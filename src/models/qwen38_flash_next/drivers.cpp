@@ -194,13 +194,120 @@ std::shared_ptr<models::qwen38_flash_next::Model> LoadFlashNextModel(
     std::cerr << "Unsupported Flash-Next chat template: " << error << '\n';
     return nullptr;
   }
+  const auto& po = opt.provider_options;
+  const double memory_budget_gb =
+      ext::FindOption<double>(po, "--memory-budget-gb")
+          ? *ext::FindOption<double>(po, "--memory-budget-gb")
+          : 0.0;
+  const bool ssd_stats = ext::FindOption<bool>(po, "--ssd-stats")
+                             ? *ext::FindOption<bool>(po, "--ssd-stats")
+                             : false;
+  const float cache_prior_bias =
+      ext::FindOption<double>(po, "--cache-prior-bias")
+          ? static_cast<float>(
+                *ext::FindOption<double>(po, "--cache-prior-bias"))
+          : 0.0F;
+  const std::string cache_policy =
+      ext::FindOption<std::string>(po, "--cache-policy")
+          ? *ext::FindOption<std::string>(po, "--cache-policy")
+          : "lru";
+  const std::string cache_slot_profile =
+      ext::FindOption<std::string>(po, "--cache-slot-profile")
+          ? *ext::FindOption<std::string>(po, "--cache-slot-profile")
+          : "skewed";
+  const float cache_router_bonus =
+      ext::FindOption<double>(po, "--cache-router-bonus")
+          ? static_cast<float>(
+                *ext::FindOption<double>(po, "--cache-router-bonus"))
+          : 0.0F;
+  const auto* core_opt =
+      ext::FindOption<std::int64_t>(po, "--cache-router-bonus-core");
+  const auto* skip_opt =
+      ext::FindOption<std::int64_t>(po, "--cache-router-bonus-skip-layers");
+  const auto* shadow_streak_opt =
+      ext::FindOption<std::int64_t>(po, "--shadow-prefetch-streak");
+  const auto* shadow_rank_opt =
+      ext::FindOption<std::int64_t>(po, "--shadow-prefetch-max-rank");
+  if (shadow_streak_opt &&
+      (*shadow_streak_opt < 0 || *shadow_streak_opt > 32)) {
+    std::cerr << "--shadow-prefetch-streak must be between 0 and 32\n";
+    return nullptr;
+  }
+  if (shadow_rank_opt && (*shadow_rank_opt < 0 || *shadow_rank_opt > 31)) {
+    std::cerr << "--shadow-prefetch-max-rank must be between 0 and 31\n";
+    return nullptr;
+  }
+  const float mtp_verify_acceptance_floor =
+      ext::FindOption<double>(po, "--mtp-verify-acceptance-floor")
+          ? static_cast<float>(
+                *ext::FindOption<double>(po, "--mtp-verify-acceptance-floor"))
+          : 0.0F;
+  const auto* ple_shelf_opt = ext::FindOption<bool>(po, "--ple-shelf");
+  const auto* ple_shelf_mib_opt =
+      ext::FindOption<std::int64_t>(po, "--ple-shelf-mib");
+  if (ple_shelf_opt && ple_shelf_mib_opt) {
+    std::cerr << "--ple-shelf and --ple-shelf-mib are mutually exclusive\n";
+    return nullptr;
+  }
+  if (ple_shelf_mib_opt &&
+      (*ple_shelf_mib_opt < 0 ||
+       *ple_shelf_mib_opt > std::numeric_limits<std::uint32_t>::max())) {
+    std::cerr << "Invalid integer for ple-shelf-mib\n";
+    return nullptr;
+  }
+  const std::size_t ple_shelf_bytes =
+      ple_shelf_mib_opt
+          ? static_cast<std::size_t>(*ple_shelf_mib_opt) * 1024 * 1024
+          : models::qwen38_flash_next::kDefaultPleShelfBytes;
+  const auto* prefetch_opt =
+      ext::FindOption<std::int64_t>(po, "--prefetch-layers-ahead");
+  if (prefetch_opt && (*prefetch_opt <= 0 || *prefetch_opt > 64)) {
+    std::cerr << "Invalid integer for prefetch-layers-ahead\n";
+    return nullptr;
+  }
+  const std::uint32_t prefetch_layers_ahead =
+      prefetch_opt ? static_cast<std::uint32_t>(*prefetch_opt) : 2U;
+  const bool prompt_lookup = ext::FindOption<bool>(po, "--prompt-lookup")
+                                 ? *ext::FindOption<bool>(po, "--prompt-lookup")
+                                 : false;
+  if (core_opt && (*core_opt < 0 ||
+                   *core_opt > std::numeric_limits<std::uint32_t>::max())) {
+    std::cerr << "--cache-router-bonus-core must be non-negative\n";
+    return nullptr;
+  }
+  if (skip_opt && (*skip_opt < 0 ||
+                   *skip_opt > std::numeric_limits<std::uint32_t>::max())) {
+    std::cerr << "--cache-router-bonus-skip-layers must be non-negative\n";
+    return nullptr;
+  }
   auto model = models::qwen38_flash_next::Model::Load(
       opt.model_path,
       {.max_context = kDefaultContext,
+       .memory_budget_gb = memory_budget_gb,
+       .ssd_stats = ssd_stats,
+       .cache_prior_bias = cache_prior_bias,
+       .cache_policy = cache_policy,
+       .cache_slot_profile = cache_slot_profile,
+       .cache_router_bonus = cache_router_bonus,
+       .cache_router_bonus_core =
+           core_opt ? static_cast<std::uint32_t>(*core_opt) : 0U,
+       .cache_router_bonus_skip_layers =
+           skip_opt ? static_cast<std::uint32_t>(*skip_opt) : 0U,
+       .shadow_prefetch_streak =
+           shadow_streak_opt ? static_cast<std::uint32_t>(*shadow_streak_opt)
+                             : 0U,
+       .shadow_prefetch_max_rank =
+           shadow_rank_opt ? static_cast<std::uint32_t>(*shadow_rank_opt) : 1U,
+       .mtp_verify_acceptance_floor = mtp_verify_acceptance_floor,
+       .ple_shelf_bytes = ple_shelf_bytes,
        .mtp_model_path =
            opt.speculative_backend == "mtp" ? opt.mtp_model_path : "",
        .max_draft_tokens = opt.draft_tokens,
-       .vision_model_path = opt.vision_model_path},
+       .vision_model_path = opt.vision_model_path,
+       .prompt_lookup = prompt_lookup,
+       .prefetch_layers_ahead = prefetch_layers_ahead,
+       .reserve_vision_session_bytes =
+           !opt.image_paths.empty() || !opt.vision_model_path.empty()},
       &error);
   PrintModelLoadTime(load_start, model != nullptr);
   if (!model)
@@ -247,6 +354,9 @@ int GenerateFlashNextResponse(const ext::TextPromptOptions& opt,
       break;
   }
   std::cout << '\n';
+  const bool ssd_stats =
+      ext::FindOption<bool>(opt.provider_options, "--ssd-stats") &&
+      *ext::FindOption<bool>(opt.provider_options, "--ssd-stats");
   if (opt.verbose) {
     const double seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
@@ -261,9 +371,27 @@ int GenerateFlashNextResponse(const ext::TextPromptOptions& opt,
                 << " accepted=" << stats.accepted - stats_before.accepted
                 << " lookup_proposed=" << stats.lookup - stats_before.lookup
                 << " lookup_accepted="
-                << stats.lookup_accepted - stats_before.lookup_accepted << '\n';
+                << stats.lookup_accepted - stats_before.lookup_accepted
+                << " prefix_cold_misses="
+                << stats.prefix_cold_experts - stats_before.prefix_cold_experts
+                << " tail_cold_misses="
+                << stats.tail_cold_experts - stats_before.tail_cold_experts
+                << " prefix_stall_ms="
+                << static_cast<double>(stats.prefix_stall_nanoseconds -
+                                       stats_before.prefix_stall_nanoseconds) /
+                       1.0e6
+                << " tail_stall_ms="
+                << static_cast<double>(stats.tail_stall_nanoseconds -
+                                       stats_before.tail_stall_nanoseconds) /
+                       1.0e6
+                << '\n';
     }
     PrintTokenTrace(generated);
+  }
+  if (ssd_stats) {
+    const auto report = model.SsdStatsReport();
+    if (!report.empty())
+      std::cerr << report;
   }
   return 0;
 }
@@ -326,14 +454,99 @@ int RunQwen38FlashNextBenchmarkImpl(
     return 1;
   }
 
+  const auto& po = options.provider_options;
+  const double memory_budget_gb =
+      ext::FindOption<double>(po, "--memory-budget-gb")
+          ? *ext::FindOption<double>(po, "--memory-budget-gb")
+          : 0.0;
+  const bool ssd_stats = ext::FindOption<bool>(po, "--ssd-stats")
+                             ? *ext::FindOption<bool>(po, "--ssd-stats")
+                             : false;
+  const float cache_prior_bias =
+      ext::FindOption<double>(po, "--cache-prior-bias")
+          ? static_cast<float>(
+                *ext::FindOption<double>(po, "--cache-prior-bias"))
+          : 0.0F;
+  const std::string cache_policy =
+      ext::FindOption<std::string>(po, "--cache-policy")
+          ? *ext::FindOption<std::string>(po, "--cache-policy")
+          : "lru";
+  const std::string cache_slot_profile =
+      ext::FindOption<std::string>(po, "--cache-slot-profile")
+          ? *ext::FindOption<std::string>(po, "--cache-slot-profile")
+          : "skewed";
+  const float cache_router_bonus =
+      ext::FindOption<double>(po, "--cache-router-bonus")
+          ? static_cast<float>(
+                *ext::FindOption<double>(po, "--cache-router-bonus"))
+          : 0.0F;
+  const auto* core_opt =
+      ext::FindOption<std::int64_t>(po, "--cache-router-bonus-core");
+  const auto* skip_opt =
+      ext::FindOption<std::int64_t>(po, "--cache-router-bonus-skip-layers");
+  const auto* shadow_streak_opt =
+      ext::FindOption<std::int64_t>(po, "--shadow-prefetch-streak");
+  const auto* shadow_rank_opt =
+      ext::FindOption<std::int64_t>(po, "--shadow-prefetch-max-rank");
+  if (shadow_streak_opt &&
+      (*shadow_streak_opt < 0 || *shadow_streak_opt > 32)) {
+    std::cerr << "--shadow-prefetch-streak must be between 0 and 32\n";
+    return 1;
+  }
+  if (shadow_rank_opt && (*shadow_rank_opt < 0 || *shadow_rank_opt > 31)) {
+    std::cerr << "--shadow-prefetch-max-rank must be between 0 and 31\n";
+    return 1;
+  }
+  const float mtp_verify_acceptance_floor =
+      ext::FindOption<double>(po, "--mtp-verify-acceptance-floor")
+          ? static_cast<float>(
+                *ext::FindOption<double>(po, "--mtp-verify-acceptance-floor"))
+          : 0.0F;
+  const auto* ple_shelf_opt = ext::FindOption<bool>(po, "--ple-shelf");
+  const auto* ple_shelf_mib_opt =
+      ext::FindOption<std::int64_t>(po, "--ple-shelf-mib");
+  if (ple_shelf_opt && ple_shelf_mib_opt) {
+    std::cerr
+        << "Error: --ple-shelf and --ple-shelf-mib are mutually exclusive\n";
+    return 1;
+  }
+  const std::size_t ple_shelf_bytes =
+      ple_shelf_mib_opt
+          ? static_cast<std::size_t>(*ple_shelf_mib_opt) * 1024 * 1024
+          : qfn::kDefaultPleShelfBytes;
+  const auto* prefetch_opt =
+      ext::FindOption<std::int64_t>(po, "--prefetch-layers-ahead");
+  const std::uint32_t prefetch_layers_ahead =
+      prefetch_opt ? static_cast<std::uint32_t>(*prefetch_opt) : 2U;
+
   std::string error;
   auto model = qfn::Model::Load(
       options.model_path,
       qfn::ModelOptions{
           .max_context = static_cast<std::uint32_t>(required_context),
+          .memory_budget_gb = memory_budget_gb,
+          .ssd_stats = ssd_stats,
+          .cache_prior_bias = cache_prior_bias,
+          .cache_policy = cache_policy,
+          .cache_slot_profile = cache_slot_profile,
+          .cache_router_bonus = cache_router_bonus,
+          .cache_router_bonus_core =
+              core_opt ? static_cast<std::uint32_t>(*core_opt) : 0U,
+          .cache_router_bonus_skip_layers =
+              skip_opt ? static_cast<std::uint32_t>(*skip_opt) : 0U,
+          .shadow_prefetch_streak =
+              shadow_streak_opt ? static_cast<std::uint32_t>(*shadow_streak_opt)
+                                : 0U,
+          .shadow_prefetch_max_rank =
+              shadow_rank_opt ? static_cast<std::uint32_t>(*shadow_rank_opt)
+                              : 1U,
+          .mtp_verify_acceptance_floor = mtp_verify_acceptance_floor,
+          .ple_shelf_bytes = ple_shelf_bytes,
           .mtp_model_path = mtp ? options.mtp_model_path : "",
           .max_draft_tokens = std::max<std::uint32_t>(1, options.draft_tokens),
           .rope_scaling = rope_scaling,
+          .prefetch_layers_ahead = prefetch_layers_ahead,
+          .reserve_vision_session_bytes = false,
       },
       &error);
   if (model == nullptr) {
@@ -547,6 +760,11 @@ int RunQwen38FlashNextBenchmarkImpl(
     }
   }
   std::cout << '\n';
+  if (ssd_stats) {
+    const auto report = model->SsdStatsReport();
+    if (!report.empty())
+      std::cerr << report;
+  }
   return 0;
 }
 
