@@ -29,6 +29,10 @@ struct Format {
       return {32, 24};
     case GgmlType::kIQ4_NL:
       return {32, 18};
+    case GgmlType::kIQ4_XS:
+      return {256, 136};
+    case GgmlType::kIQ3_S:
+      return {256, 110};
     case GgmlType::kQ4_K:
       return {256, 144};
     case GgmlType::kQ5_K:
@@ -118,15 +122,19 @@ struct Binder {
     HcMixer m;
     const std::uint64_t hc_dim = c.HcDim();
     m.norm = Get(prefix + "_norm.weight", hc_dim, 1, 1, {GgmlType::kF32});
+    // Dense I/K-quants are re-encoded to Q8_0 at upload; the other formats
+    // run natively. Swift's F16 inject and convolution weights widen to F32.
+    const auto mixer_dense = {
+        GgmlType::kQ8_0,  GgmlType::kBF16,   GgmlType::kF16,   GgmlType::kF32,
+        GgmlType::kQ4_K,  GgmlType::kQ5_K,   GgmlType::kQ6_K,  GgmlType::kQ5_1,
+        GgmlType::kIQ3_S, GgmlType::kIQ4_XS, GgmlType::kIQ4_NL};
     m.down =
-        Get(prefix + "_down.weight", hc_dim, c.hc_low_rank, 1,
-            {GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kF16, GgmlType::kF32});
-    m.up =
-        Get(prefix + "_up.weight", c.hc_low_rank, hc_dim, 1,
-            {GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kF16, GgmlType::kF32});
+        Get(prefix + "_down.weight", hc_dim, c.hc_low_rank, 1, mixer_dense);
+    m.up = Get(prefix + "_up.weight", c.hc_low_rank, hc_dim, 1, mixer_dense);
     if (with_inject) {
-      m.inject = Get(prefix + "_inject.weight", hc_dim, c.hc_count, 1,
-                     {GgmlType::kF32, GgmlType::kQ8_0, GgmlType::kBF16});
+      m.inject = Get(
+          prefix + "_inject.weight", hc_dim, c.hc_count, 1,
+          {GgmlType::kF32, GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kF16});
     }
     return m;
   }
@@ -138,10 +146,13 @@ struct Binder {
     const std::string p = "blk." + std::to_string(il) + ".";
     const std::uint64_t hidden = c.hidden_size;
     const std::uint64_t hc_dim = c.HcDim();
-    const auto dense = {GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kF16,
-                        GgmlType::kF32};
-    const auto experts = {GgmlType::kQ4_K, GgmlType::kQ5_K, GgmlType::kQ6_K,
-                          GgmlType::kQ5_1, GgmlType::kQ8_0};
+    const auto dense = {GgmlType::kQ8_0,   GgmlType::kBF16,  GgmlType::kF16,
+                        GgmlType::kF32,    GgmlType::kQ4_K,  GgmlType::kQ5_K,
+                        GgmlType::kQ6_K,   GgmlType::kQ5_1,  GgmlType::kIQ3_S,
+                        GgmlType::kIQ4_XS, GgmlType::kIQ4_NL};
+    const auto experts = {GgmlType::kQ4_K,   GgmlType::kQ5_K,  GgmlType::kQ6_K,
+                          GgmlType::kQ5_1,   GgmlType::kQ8_0,  GgmlType::kIQ3_S,
+                          GgmlType::kIQ4_XS, GgmlType::kIQ4_NL};
 
     l.hc_attn = Mixer(p + "hc_attn", c, true);
     l.hc_ffn = Mixer(p + "hc_ffn", c, true);
@@ -151,8 +162,9 @@ struct Binder {
           Get(p + "attn_qkv.weight", hidden, c.SsmConvChannels(), 1, dense);
       l.ssm_gate =
           Get(p + "attn_gate.weight", hidden, c.SsmValueDim(), 1, dense);
-      l.ssm_conv1d = Get(p + "ssm_conv1d.weight", c.ssm_conv_kernel,
-                         c.SsmConvChannels(), 1, {GgmlType::kF32});
+      l.ssm_conv1d =
+          Get(p + "ssm_conv1d.weight", c.ssm_conv_kernel, c.SsmConvChannels(),
+              1, {GgmlType::kF32, GgmlType::kF16, GgmlType::kBF16});
       l.ssm_alpha = Get(p + "ssm_alpha.weight", hidden, c.ssm_num_v_heads, 1,
                         {GgmlType::kF32, GgmlType::kBF16, GgmlType::kQ8_0});
       l.ssm_beta = Get(p + "ssm_beta.weight", hidden, c.ssm_num_v_heads, 1,
@@ -195,7 +207,7 @@ struct Binder {
       l.ple_norm_conv =
           Get(p + "ple_norm_conv.weight", hc_dim, 1, 1, {GgmlType::kF32});
       l.ple_conv1d = Get(p + "ple_conv1d.weight", c.ple_conv_kernel, hc_dim, 1,
-                         {GgmlType::kF32});
+                         {GgmlType::kF32, GgmlType::kF16, GgmlType::kBF16});
     }
 
     l.router = Get(p + "ffn_gate_inp.weight", hidden, c.num_experts, 1,
@@ -248,8 +260,10 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
   ModelWeights w;
   w.config = *config;
   const Config& c = w.config;
-  const auto dense = {GgmlType::kQ8_0, GgmlType::kQ6_K, GgmlType::kBF16,
-                      GgmlType::kF16, GgmlType::kF32};
+  const auto dense = {GgmlType::kQ8_0,   GgmlType::kQ6_K,  GgmlType::kBF16,
+                      GgmlType::kF16,    GgmlType::kF32,   GgmlType::kQ4_K,
+                      GgmlType::kQ5_K,   GgmlType::kQ5_1,  GgmlType::kIQ3_S,
+                      GgmlType::kIQ4_XS, GgmlType::kIQ4_NL};
 
   {
     // The vocabulary is the embedding row count; no metadata key carries it.

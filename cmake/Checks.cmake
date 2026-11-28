@@ -16,6 +16,7 @@ set(gufo_pr_targets
   cache_tiered_test
   cache_retention_test
   sched_policy_test
+  memory_budget_planner_test ssd_stats_test
   extension_runtime_test extension_role_test
   arg_parser_test transcribe_cli_test json_test json_parse_test json_write_test json_constraint_test json_schema_test gguf_reader_test gguf_header_test qwen_config_test qwen_draft_vocab_test
   gguf_identity_test

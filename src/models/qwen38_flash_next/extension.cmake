@@ -15,6 +15,7 @@ gufo_extension_target(
   LINK_LIBRARIES
     gufo_ext_runtime
     gufo_core
+    gufo_storage
     Threads::Threads
 )
 
@@ -92,6 +93,7 @@ gufo_extension_target(
   LINK_LIBRARIES
     gufo_qwen38_flash_next
     gufo_cache_hip
+    gufo_expert_cache
     gufo::qwen_family
     gufo_qwen38_flash_next_mmq
     gufo_compare

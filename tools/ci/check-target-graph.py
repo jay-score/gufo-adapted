@@ -24,6 +24,8 @@ PROTECTED = (
     "gufo_cache",
     "gufo_cache_hip",
     "gufo_core",
+    "gufo_storage",
+    "gufo_expert_cache",
     "gufo_ext_runtime",
     "gufo_ext_core",
     "gufo_ext_cache",
@@ -33,8 +35,8 @@ PROTECTED = (
 
 
 FORBIDDEN = {"gufo_serving", "gufo_http"}
-HIP_ONLY = {"gufo_hip_host", "gufo_cache_hip", "gufo_ext_hip",
-            "gufo_deepseek_v4_flash", "gufo_qwen_kernels"}
+HIP_ONLY = {"gufo_hip_host", "gufo_cache_hip", "gufo_expert_cache",
+            "gufo_ext_hip", "gufo_deepseek_v4_flash", "gufo_qwen_kernels"}
 
 
 def manifest_targets(root):
