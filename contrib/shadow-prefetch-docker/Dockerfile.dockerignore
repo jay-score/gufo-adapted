@@ -1,0 +1,11 @@
+.git
+.jj
+.direnv
+build
+Build
+result
+result-*
+.cache
+contrib/shadow-prefetch-docker/.env
+contrib/shadow-prefetch-docker/results
+*.gguf
