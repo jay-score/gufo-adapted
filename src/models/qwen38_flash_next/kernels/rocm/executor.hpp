@@ -387,8 +387,12 @@ public:
   [[nodiscard]] std::unique_ptr<Session> CreateSession(
       core::SessionMode mode, std::uint32_t max_context,
       std::string* error_msg = nullptr) const;
+  /// Backs `depth` rollback rows. Streamed experts cannot grow the scratch
+  /// after CreateSession, so only that load-time reservation passes
+  /// `reserve_streamed`; every runtime caller leaves it false.
   [[nodiscard]] bool EnsureRollback(Session& session, std::uint32_t depth,
-                                    std::string* error_msg) const;
+                                    std::string* error_msg,
+                                    bool reserve_streamed = false) const;
   /// Bytes one session's state takes: its declared state
   /// (DeclareSessionState) plus `rollback_depth` rollback rows.
   [[nodiscard]] std::size_t SessionBytes(core::SessionMode mode,
@@ -621,6 +625,8 @@ public:
   /// Reuse at most the rollback rows needed by the restored operation;
   /// restoration never grows scratch. Callers derive this bound from the
   /// restored policy (or the concrete verifier width in a diagnostic).
+  /// Streamed-expert sessions retain their load-time reservation; for them
+  /// this bound only invalidates deeper verifier graphs.
   [[nodiscard]] bool RestoreSnapshot(
       Session& session, std::span<const std::uint8_t> payload,
       SnapshotInfo* info, std::string* error_msg, std::uint32_t next_drafts = 0,
@@ -679,6 +685,7 @@ public:
   [[nodiscard]] bool has_mtp() const noexcept { return model_->has_mtp(); }
 
 private:
+  friend class Session;
   friend struct ExecutorTestAccess;  // capture failure injection in GPU tests
   friend class ext::qwen::flash_next::DefaultStages;
   Executor() = default;
