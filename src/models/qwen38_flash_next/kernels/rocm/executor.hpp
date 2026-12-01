@@ -762,8 +762,11 @@ private:
   bool DenseF16Route(const DeviceTensor& w, std::uint32_t n_tokens) const;
   void RoutedHints(const DeviceTensor& w, std::uint32_t n_tokens) const;
   /// Reads the routing of the current batch back and derives the tile
-  /// hints for its expert GEMMs (tiled batches only).
-  bool RouteHints(std::uint32_t n_tokens, std::string* error_msg) const;
+  /// hints for its expert GEMMs (tiled batches only). Desk/Room passes route
+  /// a subset of the batch's pairs, so `partial_routes` relaxes the check
+  /// that every token slot selected an expert.
+  bool RouteHints(std::uint32_t n_tokens, std::string* error_msg,
+                  bool partial_routes = false) const;
   /// The host wait of RouteHints alone (expert counts of a wide pass).
   bool WaitCounts(std::uint32_t n_tokens, std::string* error_msg) const;
   /// Routed gate/up projections followed by SwiGLU.
@@ -879,7 +882,8 @@ private:
                   bool defer_epilogue = false,
                   bool recompute_route_counts = false,
                   std::span<const ext::qwen::flash_next::LookaheadPrediction>
-                      lookahead = {}) const;
+                      lookahead = {},
+                  bool partial_routes = false) const;
   bool MoeBatch(const DeviceLayer& l, const float* x, float* out,
                 std::uint32_t rows, std::string* error,
                 const float* lookahead_residual = nullptr) const;

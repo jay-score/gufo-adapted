@@ -2702,6 +2702,10 @@ bool Executor::StreamedMoeRowsDeskRoom(
     }
     for (const auto expert : pass_experts)
       selected[static_cast<std::uint32_t>(expert)] = 1;
+    // Rows owned by another pass stay -1: RoutedCompact, ExpertCounts and the
+    // MMQ id map all skip a negative slot, so every pair is computed by
+    // exactly one pass and a later pass cannot overwrite an earlier pass's
+    // down rows with another expert's weights.
     std::fill_n(pair_slots, pair_count, -1);
     std::size_t route_index = 0;
     for (std::size_t pair = 0; pair < pair_count; ++pair) {
@@ -2735,7 +2739,8 @@ bool Executor::StreamedMoeRowsDeskRoom(
                                    pair_count * sizeof(std::int32_t),
                                    hipMemcpyHostToDevice, stream_),
                     "Desk/Room slot IDs upload", error_msg) &&
-              MoeExperts(resident_layer, x, out, rows, error_msg, true, true);
+              MoeExperts(resident_layer, x, out, rows, error_msg, true, true,
+                         {}, /*partial_routes=*/true);
     if (ok && prefetch_slots != 0 && !prefetch_routes.empty()) {
       std::string prefetch_error;
       if (!expert_cache_->Prefetch(layer.layer_index, prefetch_routes,
@@ -3706,8 +3711,8 @@ bool Executor::WaitCounts(std::uint32_t n_tokens,
          Check(hipEventSynchronize(counts_ready_), "expert counts", error_msg);
 }
 
-bool Executor::RouteHints(std::uint32_t n_tokens,
-                          std::string* error_msg) const {
+bool Executor::RouteHints(std::uint32_t n_tokens, std::string* error_msg,
+                          bool partial_routes) const {
   // Every column tile past an expert's bucket still costs a dispatch and a
   // full shared-memory reservation, so the grid is cut to the real largest
   // bucket. Counts are downloaded before the shared expert; wait only for
@@ -3740,10 +3745,11 @@ bool Executor::RouteHints(std::uint32_t n_tokens,
   // a token's router logits are not finite: then it picks none, and the
   // expert GEMMs would run without that token (or, for a whole pass, with
   // no tiles at all). Name the cause rather than a GEMM failure. A last-row
-  // catch-up reads the counts of the whole batch it follows.
+  // catch-up reads the counts of the whole batch it follows. Desk/Room passes
+  // own only a subset of the pairs, so their counts are short by design.
   const std::uint64_t slots =
       static_cast<std::uint64_t>(n_tokens) * c.num_experts_used;
-  if (counts_tokens_ == n_tokens && routed != slots) {
+  if (!partial_routes && counts_tokens_ == n_tokens && routed != slots) {
     AssignError(error_msg, "router selected no expert for " +
                                std::to_string(slots - routed) + " of " +
                                std::to_string(slots) +
@@ -5030,10 +5036,11 @@ bool Executor::WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const {
   return UsesRoutedF16Experts(l, config(), n_tokens);
 }
 
-bool Executor::MoeExperts(
-    const DeviceLayer& l, const float* x, float* out, std::uint32_t n_tokens,
-    std::string* error_msg, bool defer_epilogue, bool recompute_route_counts,
-    std::span<const LookaheadPrediction> lookahead) const {
+bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
+                          std::uint32_t n_tokens, std::string* error_msg,
+                          bool defer_epilogue, bool recompute_route_counts,
+                          std::span<const LookaheadPrediction> lookahead,
+                          bool partial_routes) const {
   if (l.experts_streamed) {
     if (defer_epilogue || recompute_route_counts) {
       AssignError(error_msg,
@@ -5058,7 +5065,7 @@ bool Executor::MoeExperts(
       return false;
     }
   }
-  if (!RouteHints(n_tokens, error_msg)) {
+  if (!RouteHints(n_tokens, error_msg, partial_routes)) {
     const auto index = LayerHandle(l).index();
     if (error_msg)
       *error_msg += index == ext::qwen::flash_next::Layer::kMtp
