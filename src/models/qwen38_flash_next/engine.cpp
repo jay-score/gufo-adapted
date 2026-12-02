@@ -17,6 +17,7 @@
 #include <sstream>
 #include <type_traits>
 
+#include "src/mem/ledger.hpp"
 #include "src/models/qwen38_flash_next/continuation_hooks.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/device_model.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/executor.hpp"
@@ -328,7 +329,7 @@ std::shared_ptr<Model> Model::Load(
     const bool has_available =
         hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess;
     (void)total_bytes;
-    const std::uint64_t host_available_bytes = gufo::ext::HostAvailableBytes();
+    const std::uint64_t host_available_bytes = gufo::mem::HostAvailableBytes();
     storage::MemoryBudgetInputs inputs{
         .budget_gb = options.memory_budget_gb,
         .backbone_bytes = backbone_bytes,
