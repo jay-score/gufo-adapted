@@ -256,6 +256,11 @@ std::shared_ptr<Model> Model::Load(
   exec.max_batch = std::min(kWidePrefillChunkTokens + kPrefillTailTokens,
                             options.max_context);
   exec.narrow_batch = m->PrefillThroughCapacity();
+  // A budgeted run cannot spend the wide pass's fixed shared scratch on top of
+  // its expert cache without leaving host pages short for snapshots. Keep the
+  // unbudgeted wide path and run budgeted prompts in narrow passes.
+  if (options.memory_budget_gb > 0.0)
+    exec.max_batch = exec.narrow_batch;
   exec.max_logit_rows =
       m->mtp_weights_
           ? static_cast<std::uint32_t>(std::min<std::uint64_t>(
@@ -323,8 +328,7 @@ std::shared_ptr<Model> Model::Load(
     const bool has_available =
         hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess;
     (void)total_bytes;
-    const std::uint64_t host_available_bytes =
-        gufo::ext::HostAvailableBytes();
+    const std::uint64_t host_available_bytes = gufo::ext::HostAvailableBytes();
     storage::MemoryBudgetInputs inputs{
         .budget_gb = options.memory_budget_gb,
         .backbone_bytes = backbone_bytes,
@@ -339,12 +343,11 @@ std::shared_ptr<Model> Model::Load(
         .has_wddm_available = has_available,
         .host_available_bytes =
             static_cast<std::size_t>(std::min<std::uint64_t>(
-                host_available_bytes,
-                std::numeric_limits<std::size_t>::max())),
+                host_available_bytes, std::numeric_limits<std::size_t>::max())),
         .has_host_available = host_available_bytes != 0,
-        .host_reserve_bytes = static_cast<std::size_t>(
-            gufo::ext::kHostSnapshotHeadroomBytes +
-            kSnapshotStagingReserveBytes),
+        .host_reserve_bytes =
+            static_cast<std::size_t>(gufo::ext::kHostSnapshotHeadroomBytes +
+                                     kSnapshotStagingReserveBytes),
         .routed_expert_bytes = m->device_->routed_expert_bytes(),
     };
     storage::MemoryBudgetPlan plan;
