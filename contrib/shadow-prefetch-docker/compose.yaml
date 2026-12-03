@@ -37,8 +37,8 @@ x-gufo-runtime: &gufo-runtime
     - /dev/kfd
     - /dev/dri
   group_add:
-    - video
-    - render
+    - "${GUFO_VIDEO_GID:-video}"
+    - "${GUFO_RENDER_GID:-render}"
   security_opt:
     - seccomp=unconfined
   ulimits:
