@@ -735,6 +735,13 @@ Session::~Session() {
   for (auto& [key, exec] : graphs_) {
     (void)hipGraphExecDestroy(exec);
   }
+  // A streamed-expert session keeps its load-time rollback reservation through
+  // every reset and restore; release it here, after the graphs that may
+  // reference those rows are gone. Non-streamed sessions already freed theirs
+  // in TrimRollback(0), so this loop is empty for them.
+  for (void* allocation : rollback_allocations_) {
+    (void)hipFree(allocation);
+  }
   state_.reset();
 }
 
@@ -957,6 +964,12 @@ void Session::TrimRollback(std::uint32_t depth) noexcept {
       ++it;
     }
   }
+  if (owner_ != nullptr && owner_->options_.streamed_experts) {
+    // Rollback rows are reserved for the session's full speculative width at
+    // CreateSession when experts stream. Trimming invalidates graphs only; it
+    // never releases device memory during a request or reset.
+    return;
+  }
   for (auto row = depth; row < rollback_depth_; ++row) {
     (void)hipFree(rollback_allocations_[row]);
     for (auto& layer : linear_) {
@@ -982,6 +995,8 @@ void Session::Reset(bool reuse_mtp) {
   chain_rows_ = 0;
   gdn_conv_pending_ = 0;
   chain_spec_ = false;
+  // Streamed experts reserve that bound at CreateSession and cannot grow it
+  // later, so TrimRollback keeps it across resets as well.
   if (!reuse_mtp || !mtp_enabled_)
     TrimRollback(0);
   snapshot_lineage_.reset();
@@ -2986,6 +3001,14 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
        !Check(hipStreamSynchronize(stream_), "draft table init", error_msg))) {
     return nullptr;
   }
+  // Streamed experts cannot grow rollback scratch later: every session
+  // reserves its worst-case rollback rows here, before serving.
+  if (options_.streamed_experts && s->mtp_enabled_ &&
+      options_.max_speculative > 1 &&
+      !EnsureRollback(*s, options_.max_speculative - 1, error_msg,
+                      /*reserve_streamed=*/true)) {
+    return nullptr;
+  }
   return s;
 }
 
@@ -3077,10 +3100,11 @@ bool Executor::DraftLogits(const Session& session, const float* x,
 }
 
 bool Executor::EnsureRollback(Session& session, std::uint32_t depth,
-                              std::string* error_msg) const {
+                              std::string* error_msg,
+                              bool reserve_streamed) const {
   if (depth <= session.rollback_depth_)
     return true;
-  if (options_.streamed_experts) {
+  if (options_.streamed_experts && !reserve_streamed) {
     AssignError(error_msg,
                 "session rollback depth exceeds its load-time reservation");
     return false;
@@ -3392,7 +3416,17 @@ std::size_t Executor::SessionBytes(core::SessionMode mode,
                                    std::uint32_t rollback_depth) const {
   return DeclareSessionState(mode, max_context)
              .state.Bytes(gufo::mem::StateBytes::kSize) +
-         RollbackBytes(rollback_depth);
+         RollbackBytes(rollback_depth) + GdnRingBytes();
+}
+
+std::size_t Executor::GdnRingBytes() const noexcept {
+  const auto& c = config();
+  const std::size_t linear =
+      c.num_layers - c.num_layers / c.full_attention_interval;
+  return linear * kGdnChainSlots *
+         GdnRollbackRowFloats(1, c.ssm_num_k_heads, c.ssm_num_v_heads,
+                              c.ssm_head_dim) *
+         sizeof(float);
 }
 
 std::size_t Executor::DeferredScratchBytes() const {
@@ -7078,7 +7112,9 @@ bool Executor::RestoreSnapshot(Session& session,
   session.snapshot_lineage_.reset();
   // Every live state region is overwritten below. Retain only scratch that
   // the restored operation can use; this never allocates new rollback rows.
-  // Explicit reset and failed restoration still release all scratch.
+  // A streamed-expert session keeps its load-time reservation and only
+  // invalidates deeper verifier graphs; other sessions release scratch on
+  // explicit reset and failed restoration.
   const auto remaining = session.max_context_ - h.position;
   session.TrimRollback(std::min({next_drafts, options_.max_speculative - 1,
                                  remaining ? remaining - 1 : 0}));
