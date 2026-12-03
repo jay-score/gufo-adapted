@@ -18,6 +18,9 @@ struct MemoryBudgetInputs {
   std::size_t safety_margin_bytes{0};
   std::size_t wddm_available_bytes{0};
   bool has_wddm_available{false};
+  std::size_t host_available_bytes{0};
+  bool has_host_available{false};
+  std::size_t host_reserve_bytes{0};
   std::size_t routed_expert_bytes{0};
 };
 
@@ -34,6 +37,10 @@ struct MemoryBudgetPlan {
   std::size_t wddm_available_bytes{0};
   std::size_t wddm_expert_limit_bytes{0};
   bool has_wddm_available{false};
+  std::size_t host_available_bytes{0};
+  std::size_t host_expert_limit_bytes{0};
+  std::size_t host_reserve_bytes{0};
+  bool has_host_available{false};
   std::size_t fixed_bytes{0};
   std::size_t routed_expert_bytes{0};
   std::size_t available_for_experts_bytes{0};
