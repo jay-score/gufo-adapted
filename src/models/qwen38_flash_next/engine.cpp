@@ -9,6 +9,7 @@
 #include <gufo/ext/experimental/moe_streaming.hpp>
 #include <gufo/ext/families/qwen/draft_vocab/draft_vocab.hpp>
 #include <gufo/ext/gguf_reader.hpp>
+#include <gufo/ext/host_budget.hpp>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -17,6 +18,7 @@
 #include <sstream>
 #include <type_traits>
 
+#include "src/runtime/mem/ledger.hpp"
 #include "src/models/qwen38_flash_next/continuation_hooks.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/device_model.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/executor.hpp"
@@ -51,6 +53,10 @@ constexpr std::uint32_t kWidePrefillChunkTokens = 14208;
 // A prompt ending this close past a chunk finishes in that chunk: a separate
 // tail pass costs about as much as this many more chunk rows.
 constexpr std::uint32_t kPrefillTailTokens = 128;
+// A snapshot capture needs room for its backing and staging beside the host
+// reserve; the component cache commits both from host pages.
+constexpr std::uint64_t kSnapshotStagingReserveBytes =
+    std::uint64_t{512} * 1024 * 1024;
 
 void AssignError(std::string* error_msg, std::string_view message) {
   if (error_msg != nullptr) {
@@ -376,6 +382,7 @@ std::shared_ptr<Model> Model::Load(
     const bool has_available =
         hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess;
     (void)total_bytes;
+    const std::uint64_t host_available_bytes = gufo::mem::HostAvailableBytes();
     storage::MemoryBudgetInputs inputs{
         .budget_gb = options.memory_budget_gb,
         .backbone_bytes = backbone_bytes,
@@ -388,6 +395,14 @@ std::shared_ptr<Model> Model::Load(
         .safety_margin_bytes = memory_safety_margin_bytes,
         .wddm_available_bytes = free_bytes,
         .has_wddm_available = has_available,
+        .host_available_bytes =
+            static_cast<std::size_t>(std::min<std::uint64_t>(
+                host_available_bytes,
+                std::numeric_limits<std::size_t>::max())),
+        .has_host_available = host_available_bytes != 0,
+        .host_reserve_bytes = static_cast<std::size_t>(
+            gufo::ext::kHostSnapshotHeadroomBytes +
+            kSnapshotStagingReserveBytes),
         .routed_expert_bytes = m->device_->routed_expert_bytes(),
     };
     storage::MemoryBudgetPlan plan;

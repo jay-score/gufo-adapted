@@ -117,12 +117,57 @@ void TestWddmAndAuxiliaryReservations() {
         "pending allocations cannot exceed the WDDM availability");
 }
 
+void TestHostHeadroom() {
+  gufo::storage::MemoryBudgetInputs inputs{
+      .budget_gb = 32.0,
+      .backbone_bytes = kGiB,
+      .drafter_bytes = kGiB,
+      .ple_shelf_bytes = kGiB / 8,
+      .kv_reserved_bytes = 2 * kGiB,
+      .scratch_bytes = kGiB,
+      .reader_scratch_bytes = kGiB / 2,
+      .continuation_cache_bytes = kGiB / 4,
+      .safety_margin_bytes = 2 * kGiB,
+      .host_available_bytes = 40 * kGiB,
+      .has_host_available = true,
+      .host_reserve_bytes = 4 * kGiB,
+      .routed_expert_bytes = 64 * kGiB,
+  };
+  gufo::storage::MemoryBudgetPlan plan;
+  std::string error;
+  Check(gufo::storage::PlanMemoryBudget(inputs, &plan, &error),
+        "host-unconstrained budget should plan");
+  Check(plan.host_expert_limit_bytes == 32 * kGiB + kGiB / 8 &&
+            plan.expert_cache_bytes == 24 * kGiB + kGiB / 8,
+        "ample host memory does not reduce the budgeted expert cache");
+  Check(plan.has_host_available &&
+            plan.Format().find("host available") != std::string::npos,
+        "plan reports the host headroom inputs");
+
+  auto constrained = inputs;
+  constrained.host_available_bytes = 20 * kGiB;
+  Check(gufo::storage::PlanMemoryBudget(constrained, &plan, &error),
+        "host-constrained budget should plan");
+  Check(plan.host_expert_limit_bytes == 12 * kGiB + kGiB / 8 &&
+            plan.expert_cache_bytes == plan.host_expert_limit_bytes,
+        "host headroom clamps the expert cache when memory is short");
+
+  auto no_host = inputs;
+  no_host.has_host_available = false;
+  Check(gufo::storage::PlanMemoryBudget(no_host, &plan, &error),
+        "missing host sample falls back to the budget and WDDM caps");
+  Check(plan.host_expert_limit_bytes == 0 &&
+            plan.expert_cache_bytes == 24 * kGiB + kGiB / 8,
+        "no host sample leaves the budgeted expert cache unchanged");
+}
+
 }  // namespace
 
 int main() {
   TestBudgetArithmetic();
   TestBudgetUnderflowAndInputs();
   TestWddmAndAuxiliaryReservations();
+  TestHostHeadroom();
   if (failures != 0) {
     std::cerr << failures << " memory budget planner check(s) failed\n";
     return 1;
