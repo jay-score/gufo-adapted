@@ -1,0 +1,43 @@
+# syntax=docker/dockerfile:1.7
+#
+# Reproducible maintenance image for Qwen3.8 Flash-Next out-of-core MoE
+# experiments. Build from the repository root:
+#
+#   docker compose -f contrib/shadow-prefetch-docker/compose.yaml build
+#
+# The builder uses the repository's pinned Nix toolchain (GCC 16.2, ROCm 10.1,
+# XRT) and copies only the runtime closure into the final image. No host path
+# or host-built binary is used.
+
+ARG NIX_IMAGE=nixos/nix:latest
+FROM ${NIX_IMAGE} AS build
+
+RUN mkdir -p /etc/nix && \
+    printf '%s\n' \
+      'experimental-features = nix-command flakes' \
+      'accept-flake-config = true' \
+      >> /etc/nix/nix.conf
+
+COPY . /src
+WORKDIR /src
+
+ARG GUFO_FLAKE_ATTR=release
+RUN nix --extra-experimental-features "nix-command flakes" build \
+      path:/src#${GUFO_FLAKE_ATTR} --accept-flake-config --no-link \
+      --print-out-paths > /tmp/gufo-out \
+ && out="$(cat /tmp/gufo-out)" \
+ && mkdir -p /export/nix/store \
+ && cp -a "$out" /export/gufo \
+ && nix-store -qR "$out" | while read -r path; do cp -a "$path" /export/nix/store/; done
+
+FROM ubuntu:24.04
+
+COPY --from=build /export/nix/store /nix/store
+COPY --from=build /export/gufo /opt/gufo
+COPY contrib/shadow-prefetch-docker/bench-compare.sh /usr/local/bin/bench-compare.sh
+RUN chmod 0755 /usr/local/bin/bench-compare.sh
+
+ENV PATH=/opt/gufo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+ENTRYPOINT ["/opt/gufo/bin/gufo"]
+CMD ["serve", "llm"]
