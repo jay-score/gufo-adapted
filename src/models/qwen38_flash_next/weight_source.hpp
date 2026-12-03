@@ -24,6 +24,10 @@
 
 #include "primitives.hpp"
 
+namespace gufo::storage {
+class SsdStats;
+}  // namespace gufo::storage
+
 namespace gufo::models::qwen38_flash_next {
 struct Config;
 struct ModelWeights;
@@ -97,8 +101,10 @@ public:
   virtual std::unique_ptr<::gufo::tokenization::QwenTokenizer> Tokenizer(
       const Config& config, std::string* error) = 0;
   /// The PLE n-gram table (Config::ple_layer >= 0), read from disk per token.
-  virtual std::unique_ptr<NgramTable> Ngram(const ModelWeights& weights,
-                                            std::string* error) = 0;
+  virtual std::unique_ptr<NgramTable> Ngram(
+      const ModelWeights& weights, std::string* error,
+      std::size_t cache_bytes = std::size_t{128} * 1024 * 1024,
+      ::gufo::storage::SsdStats* stats = nullptr) = 0;
   /// File regions TensorRef::shard indexes: the trunk's, or the draft
   /// block's with `mtp`.
   [[nodiscard]] virtual std::span<const ::gufo::core::GgufMappedRegion> Regions(

@@ -6,6 +6,7 @@
 #include <hipblas/hipblas.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -32,6 +33,7 @@
 #include "src/models/qwen38_flash_next/mtp_sampling.hpp"
 #include "src/models/qwen38_flash_next/ngram.hpp"
 #include "src/models/qwen38_flash_next/stages.hpp"
+#include <gufo/ext/experimental/moe_streaming.hpp>
 
 namespace gufo::models::qwen38_flash_next::rocm {
 class Executor;
@@ -335,6 +337,23 @@ public:
     /// Largest session context. Zero selects the native context; values
     /// above it require YaRN (Config::MaxContextLength()).
     std::uint32_t max_context{0};
+    /// Allocate bounded lookahead router scratch when expert weights stream.
+    bool streamed_experts{false};
+    /// Token-prior prefetch horizon in layers (0..max_context layers).
+    std::uint32_t prefetch_layers_ahead{2};
+    /// Raw-logit-space residency bonus for router selection.
+    float cache_router_bonus{0.0F};
+    /// Number of highest-logit experts selected without the residency bonus.
+    std::uint32_t cache_router_bonus_core{0};
+    /// Skip the residency bonus for this many leading layers.
+    std::uint32_t cache_router_bonus_skip_layers{0};
+    /// Shadow-prefetch suppressed experts recurring in this many MTP rows.
+    /// Zero disables the shadow path.
+    std::uint32_t shadow_prefetch_streak{0};
+    /// Highest unbiased raw-router rank eligible for shadow prefetch.
+    std::uint32_t shadow_prefetch_max_rank{1};
+    /// Per-layer slot counts; empty keeps the uniform cache.
+    std::vector<std::uint32_t> cache_slot_profile;
     /// Per-layer stages (stages.hpp); null runs the GGUF defaults. Must
     /// outlive the executor.
     ext::qwen::flash_next::Stages* stages{nullptr};
@@ -348,6 +367,43 @@ public:
   [[nodiscard]] static std::unique_ptr<Executor> Create(
       const DeviceModel& model, NgramTable* ngram, Options options,
       std::string* error_msg = nullptr);
+  [[nodiscard]] bool EnableExpertCache(
+      std::size_t budget_bytes, gufo::storage::SsdStats* stats,
+      float cache_prior_bias,
+      gufo::storage::ExpertCacheManager::VictimPolicy victim_policy,
+      std::string* error_msg, std::span<const std::uint32_t> slot_profile = {},
+      bool scale_slot_profile = false,
+      std::span<const gufo::storage::SlotMarginalCurve> demand_curves = {});
+  /// Stage 0 wasted-tail telemetry. Active only for a kVerify forward; the
+  /// engine arms it at forward entry and takes the prefix/tail split once the
+  /// accepted prefix length is known. Rows index the verify chain
+  /// ([anchor, d1..dD]); rows [0, keep) are useful, rows [keep, rows) wasted.
+  struct SpeculativeDemandTotals {
+    std::uint64_t prefix_cold_experts{0};
+    std::uint64_t prefix_cold_bytes{0};
+    std::uint64_t prefix_stall_nanoseconds{0};
+    std::uint64_t tail_cold_experts{0};
+    std::uint64_t tail_cold_bytes{0};
+    std::uint64_t tail_stall_nanoseconds{0};
+  };
+  void BeginSpeculativeDemandTelemetry(std::uint32_t rows) const;
+  [[nodiscard]] SpeculativeDemandTotals TakeSpeculativeDemandTotals(
+      std::uint32_t keep) const;
+  /// True when routed experts stream through the out-of-core cache. A fully
+  /// resident model keeps no cache manager, so a wasted speculative row
+  /// costs no SSD reads there and verification stays full-width.
+  [[nodiscard]] bool MoeStreamingActive() const noexcept {
+    return expert_cache_ != nullptr;
+  }
+  [[nodiscard]] bool PrefetchCandidates(
+      std::span<const std::int32_t> candidate_tokens,
+      std::string* error_msg) const;
+  void FinishAllExpertPrefetch() const noexcept;
+  [[nodiscard]] std::size_t ExpertCacheBytes() const noexcept;
+  [[nodiscard]] std::uint32_t ExpertCacheSlots() const noexcept;
+  [[nodiscard]] std::string ShadowPrefetchReport() const;
+  /// Scratch this executor allocated, including the frozen QFN workspace.
+  [[nodiscard]] std::size_t ScratchBytes() const noexcept;
 
   [[nodiscard]] std::unique_ptr<Session> CreateSession(
       core::SessionMode mode, std::uint32_t max_context,
@@ -729,8 +785,11 @@ private:
   bool DenseF16Route(const DeviceTensor& w, std::uint32_t n_tokens) const;
   void RoutedHints(const DeviceTensor& w, std::uint32_t n_tokens) const;
   /// Reads the routing of the current batch back and derives the tile
-  /// hints for its expert GEMMs (tiled batches only).
-  bool RouteHints(std::uint32_t n_tokens, std::string* error_msg) const;
+  /// hints for its expert GEMMs (tiled batches only). Desk/Room passes route
+  /// a subset of the batch's pairs, so `partial_routes` relaxes the check
+  /// that every token slot selected an expert.
+  bool RouteHints(std::uint32_t n_tokens, std::string* error_msg,
+                  bool partial_routes = false) const;
   /// The host wait of RouteHints alone (expert counts of a wide pass).
   bool WaitCounts(std::uint32_t n_tokens, std::string* error_msg) const;
   /// Routed gate/up projections followed by SwiGLU.
@@ -826,20 +885,24 @@ private:
   /// Routing, then the MoeFfn stage (stages_).
   bool Moe(const DeviceLayer& l, const float* x, float* out,
            std::uint32_t n_tokens, std::string* error_msg,
-           bool last_only = false) const;
+           bool last_only = false,
+           const float* lookahead_residual = nullptr) const;
   /// The GGUF MoeFfn: shared expert (overlapped when routing.overlap),
   /// routed experts and epilogue.
   bool DefaultMoeFfn(const DeviceLayer& l,
                      const ext::qwen::flash_next::MoeRouting& routing,
                      const float* x, float* out, std::uint32_t n_tokens,
                      std::string* error_msg) const;
+  /// The layer's tensors: the streamed copy (expert cache arenas) when
+  /// experts stream, otherwise the model's own.
+  [[nodiscard]] const DeviceLayer& Layer(std::uint32_t index) const noexcept;
   /// The shared expert's rows into s_.shexp_out, on stream_.
   bool SharedExpertRows(const DeviceLayer& l, const float* x,
                         std::uint32_t n_tokens, std::string* error_msg) const;
   /// The MoE epilogue into `out` (MoeExperts' tail): F16 down rows leave it
   /// to the following combine when `out` is s_.block_out.
-  void MoeEpilogueRows(float* out, std::uint32_t n_tokens,
-                       bool half_down) const;
+  void MoeEpilogueRows(float* out, std::uint32_t n_tokens, bool half_down,
+                       bool allow_defer = true) const;
   /// The F32 epilogue MoeEpilogueRows left to the combine, into s_.block_out.
   void PendingMoeEpilogue(std::uint32_t n_tokens) const;
   /// Whether MoeExperts takes the routed F16 WMMA route, whose epilogue the
@@ -847,9 +910,68 @@ private:
   bool WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const;
   /// Runs routed experts after the router and shared expert are ready.
   bool MoeExperts(const DeviceLayer& l, const float* x, float* out,
-                  std::uint32_t n_tokens, std::string* error_msg) const;
+                  std::uint32_t n_tokens, std::string* error_msg,
+                  bool defer_epilogue = false,
+                  bool recompute_route_counts = false,
+                  std::span<const ext::qwen::flash_next::LookaheadPrediction>
+                      lookahead = {},
+                  bool partial_routes = false) const;
   bool MoeBatch(const DeviceLayer& l, const float* x, float* out,
-                std::uint32_t rows, std::string* error) const;
+                std::uint32_t rows, std::string* error,
+                const float* lookahead_residual = nullptr) const;
+  [[nodiscard]] bool CaptureExpertIds(const std::int32_t* ids,
+                                      std::size_t count,
+                                      std::string* error_msg) const;
+  /// Deferred expert-cache pin release. A streamed layer records a completion
+  /// event after its GEMV launches; the pins are released once that event is
+  /// complete, at the latest when the next layer reuses the same cache layer
+  /// or the forward pass drains. Keeping a bounded window of pins avoids a
+  /// host/GPU round-trip after every layer.
+  static constexpr std::size_t kMaxPendingLayerReleases = 8;
+  [[nodiscard]] bool CreateLayerReleaseEvents(std::size_t layers,
+                                              std::string* error_msg);
+  void DestroyLayerReleaseEvents();
+  [[nodiscard]] bool RecordLayerRelease(std::uint32_t layer,
+                                        std::string* error_msg) const;
+  [[nodiscard]] bool RetireLayerRelease(std::uint32_t layer, bool wait,
+                                        std::string* error_msg) const;
+  void RetireCompletedLayerReleases() const;
+  void DrainPendingLayerReleases() const;
+  [[nodiscard]] bool StreamedMoeRows(
+      const DeviceLayer& layer, const float* x, float* out, std::uint32_t rows,
+      std::string* error_msg, std::uint32_t compute_group_rows = 0,
+      std::span<const ext::qwen::flash_next::LookaheadPrediction> lookahead =
+          {},
+      bool defer_epilogue = true) const;
+  [[nodiscard]] bool StreamedMoeRowsDeskRoom(
+      const DeviceLayer& layer, const float* x, float* out, std::uint32_t rows,
+      std::uint32_t compute_group_rows, std::string* error_msg,
+      std::span<const ext::qwen::flash_next::LookaheadPrediction> lookahead)
+      const;
+  [[nodiscard]] bool PredictLookahead(
+      const DeviceLayer& layer, const float* residual, std::uint32_t rows,
+      std::vector<ext::qwen::flash_next::LookaheadPrediction>* predictions,
+      std::string* error_msg) const;
+  void SubmitLookaheadPrefetch(
+      std::span<const ext::qwen::flash_next::LookaheadPrediction> predictions,
+      bool prefill) const;
+  /// Shadow prefetch: suppressed non-resident experts recurring across MTP
+  /// rows. Each layer queues at most kShadowCandidateCap experts, injected one
+  /// pass later through PredictLookahead (Option B).
+  static constexpr std::uint32_t kShadowCandidateCap = 2;
+  /// Duplicate weight that lifts a shadow id above resident-heavy lookahead
+  /// hits in Prefetch's frequency ordering (it still issues one read).
+  static constexpr std::uint32_t kShadowPrefetchCopies = 8;
+  struct ShadowCandidates {
+    std::array<std::int32_t, kShadowCandidateCap> experts{};
+    std::uint8_t count{0};
+  };
+  void RecordShadowCandidates(std::uint32_t layer, std::uint32_t rows,
+                              std::uint32_t used) const noexcept;
+  void AppendShadowPrediction(
+      std::uint32_t target,
+      std::vector<ext::qwen::flash_next::LookaheadPrediction>* predictions,
+      bool consume) const;
   /// Whether a draft of `session` requesting the small head gets it.
   bool UseDraftSubset(const Session& session, bool requested) const noexcept {
     return requested && !model_->draft_output().empty() &&
@@ -953,6 +1075,56 @@ private:
   /// Stages::Hooks() has kPromptLayers: prompt passes run prompt_layers_.
   bool prompt_layer_hook_{false};
   mutable std::vector<DeviceLayer> prompt_layers_;
+  /// Trunk layers with the expert-cache arenas patched in when experts
+  /// stream; empty keeps model_->layers().
+  mutable std::vector<DeviceLayer> streamed_layers_;
+  /// Routed experts stream through this manager; null keeps them resident.
+  std::unique_ptr<gufo::storage::ExpertCacheManager> expert_cache_;
+  /// Pinned router IDs: biased ids then, with shadow raw ids, unbiased ids.
+  mutable std::int32_t* expert_ids_host_{nullptr};
+  mutable std::int32_t* expert_slot_ids_host_{nullptr};
+  /// [layer][expert] cache slot or -1, mapped for the router's residency
+  /// bonus and read by Desk/Room.
+  mutable std::int32_t* expert_id_to_slot_host_{nullptr};
+  mutable std::int32_t* expert_id_to_slot_device_{nullptr};
+  mutable std::size_t expert_ids_capacity_{0};
+  mutable hipEvent_t expert_ids_ready_{nullptr};
+  mutable bool shadow_raw_ids_enabled_{false};
+  /// The pass's token row base (s_.tokens when the pass starts), so a
+  /// streamed window can find its host token rows.
+  mutable const std::int32_t* pass_tokens_base_{nullptr};
+  // Lookahead router scratch, allocated when experts stream.
+  float* lookahead_norm_{nullptr};
+  float* lookahead_mixed_{nullptr};
+  float* lookahead_inject_{nullptr};
+  float* lookahead_router_{nullptr};
+  std::int32_t* lookahead_ids_{nullptr};
+  float* lookahead_weights_{nullptr};
+  // Stage 0 per-row demand telemetry of a verification pass.
+  static constexpr std::uint32_t kVerifyTelemetryRows = 8;
+  mutable std::uint32_t verify_telemetry_rows_{0};
+  mutable std::array<std::uint64_t, kVerifyTelemetryRows>
+      verify_row_cold_experts_{};
+  mutable std::array<std::uint64_t, kVerifyTelemetryRows>
+      verify_row_cold_bytes_{};
+  mutable std::array<std::uint64_t, kVerifyTelemetryRows>
+      verify_row_late_join_ns_{};
+  mutable std::array<std::uint64_t, kVerifyTelemetryRows>
+      verify_row_demand_read_ns_{};
+  mutable std::vector<ShadowCandidates> shadow_candidates_;
+  mutable std::vector<std::array<std::uint64_t, 512>> shadow_last_pass_;
+  mutable std::uint64_t shadow_pass_{0};
+  mutable std::uint64_t shadow_queued_{0};
+  mutable std::uint64_t shadow_submitted_{0};
+  mutable std::uint64_t shadow_skipped_cooldown_{0};
+  mutable std::uint64_t shadow_skipped_rank_{0};
+  mutable std::vector<hipEvent_t> layer_release_events_;
+  mutable std::vector<std::uint8_t> layer_release_pending_;
+  mutable std::vector<std::uint32_t> pending_layer_releases_;
+  /// Device bytes this executor allocated (ScratchBytes).
+  std::size_t scratch_allocated_bytes_{0};
+  /// Frozen QFN scratch and routed-ID workspace when experts stream.
+  std::size_t qfn_workspace_bytes_{0};
   /// The handle stages see of `l` (a trunk layer, its prompt view, or the
   /// draft block).
   [[nodiscard]] ext::qwen::flash_next::Layer LayerHandle(
@@ -1126,6 +1298,12 @@ private:
   [[nodiscard]] Scratch RowScratch(const Scratch& base,
                                    std::uint32_t offset) const;
   void UseScratch(const Scratch& scratch) const;
+  template<typename RunEpilogue>
+  bool RestoreBaseScratchThenRun(const Scratch& base,
+                                 RunEpilogue run_epilogue) const {
+    UseScratch(base);
+    return run_epilogue();
+  }
   bool DenseBatch(const DeviceTensor& w, const float* x, float* out,
                   std::uint32_t rows, std::string* error_msg) const;
   bool GatedDenseBatch(const DeviceTensor& up, const DeviceTensor& gate,
