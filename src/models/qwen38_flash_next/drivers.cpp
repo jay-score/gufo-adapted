@@ -267,6 +267,10 @@ std::shared_ptr<models::qwen38_flash_next::Model> LoadFlashNextModel(
   }
   const std::uint32_t prefetch_layers_ahead =
       prefetch_opt ? static_cast<std::uint32_t>(*prefetch_opt) : 2U;
+  const std::string dump_routing_path =
+      ext::FindOption<std::string>(po, "--dump-routing")
+          ? *ext::FindOption<std::string>(po, "--dump-routing")
+          : std::string{};
   const bool prompt_lookup = ext::FindOption<bool>(po, "--prompt-lookup")
                                  ? *ext::FindOption<bool>(po, "--prompt-lookup")
                                  : false;
@@ -306,6 +310,7 @@ std::shared_ptr<models::qwen38_flash_next::Model> LoadFlashNextModel(
        .vision_model_path = opt.vision_model_path,
        .prompt_lookup = prompt_lookup,
        .prefetch_layers_ahead = prefetch_layers_ahead,
+       .dump_routing_path = dump_routing_path,
        .reserve_vision_session_bytes =
            !opt.image_paths.empty() || !opt.vision_model_path.empty()},
       &error);
@@ -518,6 +523,10 @@ int RunQwen38FlashNextBenchmarkImpl(
       ext::FindOption<std::int64_t>(po, "--prefetch-layers-ahead");
   const std::uint32_t prefetch_layers_ahead =
       prefetch_opt ? static_cast<std::uint32_t>(*prefetch_opt) : 2U;
+  const std::string dump_routing_path =
+      ext::FindOption<std::string>(po, "--dump-routing")
+          ? *ext::FindOption<std::string>(po, "--dump-routing")
+          : std::string{};
 
   std::string error;
   auto model = qfn::Model::Load(
@@ -546,6 +555,7 @@ int RunQwen38FlashNextBenchmarkImpl(
           .max_draft_tokens = std::max<std::uint32_t>(1, options.draft_tokens),
           .rope_scaling = rope_scaling,
           .prefetch_layers_ahead = prefetch_layers_ahead,
+          .dump_routing_path = dump_routing_path,
           .reserve_vision_session_bytes = false,
       },
       &error);

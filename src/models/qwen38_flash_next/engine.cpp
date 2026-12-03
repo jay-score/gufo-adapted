@@ -274,6 +274,7 @@ std::shared_ptr<Model> Model::Load(
   exec.cache_router_bonus_skip_layers = options.cache_router_bonus_skip_layers;
   exec.shadow_prefetch_streak = options.shadow_prefetch_streak;
   exec.shadow_prefetch_max_rank = options.shadow_prefetch_max_rank;
+  exec.dump_routing_path = options.dump_routing_path;
   if (!options.cache_slot_profile.empty() &&
       options.cache_slot_profile != "uniform") {
     std::string profile_error;
@@ -599,8 +600,10 @@ std::string Model::SsdStatsReport() const {
     out << static_cast<double>(total_bytes) / kGiB << '\n';
   else
     out << "not reported\n";
-  if (executor_ != nullptr)
+  if (executor_ != nullptr) {
+    out << executor_->ShadowProbeReport();
     out << executor_->ShadowPrefetchReport();
+  }
   return report + out.str();
 }
 
