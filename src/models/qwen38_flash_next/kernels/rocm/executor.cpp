@@ -5019,8 +5019,12 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
   // Router logits and the shared-expert gate come out of one GEMM.
   // A decode pass projects and selects in one launch (see RouterFusedKernel).
   const std::int32_t* residency = nullptr;
-  if (options_.cache_router_bonus != 0.0F &&
+  // The residency map covers the trunk's streamed layers. The MTP drafter is
+  // resident and its layer index is one past that map; a bonus there both
+  // misreads the table and is unnecessary.
+  if (options_.cache_router_bonus != 0.0F && l.experts_streamed &&
       expert_id_to_slot_device_ != nullptr &&
+      static_cast<std::size_t>(l.layer_index) < model_->layers().size() &&
       l.layer_index >= options_.cache_router_bonus_skip_layers)
     residency = expert_id_to_slot_device_ +
                 static_cast<std::size_t>(l.layer_index) * c.num_experts;

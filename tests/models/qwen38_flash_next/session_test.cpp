@@ -2177,6 +2177,7 @@ int main(int argc, char** argv) {
         argv[2],
         {.max_context = execution_only ? execution_tokens + 16 : 6145,
          .memory_budget_gb = streamed_rollback_only ? 36.0 : 0.0,
+         .cache_router_bonus = streamed_rollback_only ? 0.75F : 0.0F,
          .mtp_model_path = argv[4],
          .max_draft_tokens = 7,
          .decode_concurrency = streamed_rollback_only ? 1U : 8U},
