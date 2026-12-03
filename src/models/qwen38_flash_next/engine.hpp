@@ -108,6 +108,8 @@ struct ModelOptions {
   /// Token-prior prefetch horizon in layers. Two preserves the historical
   /// lookahead; larger values fan priors out to layers 3..N-1.
   std::uint32_t prefetch_layers_ahead{2};
+  /// Binary GURT expert-routing trace path; empty disables it.
+  std::string dump_routing_path;
   /// Reserve worst-case per-session image state even before an image request.
   /// Text-only callers can disable it; serve keeps it enabled unless budgeted
   /// without an explicit --mmproj.

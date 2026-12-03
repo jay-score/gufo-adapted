@@ -317,6 +317,20 @@
       "help": "Verify only draft prefixes whose live acceptance confidence reaches this floor (0 disables; default: 0)"
     },
     {
+      "name": "--dump-routing",
+      "type": "path",
+      "commands": [
+        "serve",
+        "bench",
+        "prompt",
+        "chat"
+      ],
+      "providers": [
+        "flash-next-q4"
+      ],
+      "help": "Write a binary GURT expert-routing trace"
+    },
+    {
       "name": "--prompt-lookup",
       "type": "boolean",
       "commands": [
