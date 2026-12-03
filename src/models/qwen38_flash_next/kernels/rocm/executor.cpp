@@ -1030,6 +1030,13 @@ void Session::Reset(bool reuse_mtp) {
 }
 
 Executor::~Executor() {
+  if (route_trace_binary_.is_open()) {
+    const std::uint64_t records = route_record_seq_;
+    route_trace_binary_.seekp(24, std::ios::beg);
+    route_trace_binary_.write(reinterpret_cast<const char*>(&records),
+                              sizeof(records));
+    route_trace_binary_.flush();
+  }
   // Readers write pinned staging memory; drain them before freeing it,
   // including when a forward failed before reaching PLE.
   if (ple_pending_ || prefetch_.pending) {
@@ -1075,8 +1082,14 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   e->model_ = &model;
   e->ngram_ = ngram;
   e->options_ = options;
+  if (const char* env = std::getenv("GUFO_SHADOW_PROBE"))
+    e->shadow_probe_enabled_ = env[0] != '\0' && std::string_view(env) != "0";
   e->shadow_raw_ids_enabled_ =
-      options.streamed_experts && options.shadow_prefetch_streak > 0;
+      e->shadow_probe_enabled_ ||
+      (options.streamed_experts && options.shadow_prefetch_streak > 0);
+  if (e->options_.route_trace_path.empty())
+    if (const char* env = std::getenv("GUFO_EXPERT_ROUTE_TRACE"))
+      e->options_.route_trace_path = env;
   e->options_.max_batch = std::max<std::uint32_t>(1, options.max_batch);
   e->narrow_batch_ =
       options.narrow_batch == 0
@@ -1137,6 +1150,25 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     return nullptr;
   }
   const Config& c = model.config();
+  if (!e->options_.route_trace_path.empty()) {
+    e->route_trace_.open(e->options_.route_trace_path,
+                         std::ios::out | std::ios::trunc);
+    if (!e->route_trace_) {
+      AssignError(error_msg, "failed to open expert route trace: " +
+                                 e->options_.route_trace_path);
+      return nullptr;
+    }
+  }
+  if (!e->options_.dump_routing_path.empty()) {
+    e->route_trace_binary_.open(
+        e->options_.dump_routing_path,
+        std::ios::out | std::ios::binary | std::ios::trunc);
+    if (!e->route_trace_binary_) {
+      AssignError(error_msg, "failed to open binary routing trace: " +
+                                 e->options_.dump_routing_path);
+      return nullptr;
+    }
+  }
   if (options.max_context > c.MaxContextLength()) {
     AssignError(error_msg, "executor context exceeds the model context");
     return nullptr;
@@ -1223,8 +1255,8 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   s.ctx_q8_1 = q8_1(c.AttentionQDim());
   e->hc_fused_state_ = Alloc<std::uint8_t>(
       a, HcMixQ8FusedStateBytes(), error_msg, &e->scratch_allocated_bytes_);
-  e->gdn_fused_state_ = Alloc<std::uint8_t>(
-      a, GdnFusedStateBytes(), error_msg, &e->scratch_allocated_bytes_);
+  e->gdn_fused_state_ = Alloc<std::uint8_t>(a, GdnFusedStateBytes(), error_msg,
+                                            &e->scratch_allocated_bytes_);
   e->router_fused_state_ = Alloc<std::uint8_t>(
       a, RouterFusedStateBytes(), error_msg, &e->scratch_allocated_bytes_);
   e->indexer_fused_state_ = Alloc<std::uint8_t>(
@@ -1854,6 +1886,8 @@ bool Executor::EnableExpertCache(
     prompt_layers_ = streamed_layers_;
   if (!CreateLayerReleaseEvents(layers.size(), error_msg))
     return false;
+  if (shadow_probe_enabled_)
+    shadow_probe_layers_.resize(layers.size());
   if (options_.shadow_prefetch_streak > 0) {
     shadow_candidates_.resize(layers.size());
     shadow_last_pass_.resize(layers.size());
@@ -1861,6 +1895,48 @@ bool Executor::EnableExpertCache(
   gufo::storage::ExpertCacheManager::WarmupResult warmup;
   if (!expert_cache_->Prewarm(&warmup, error_msg))
     return false;
+  if (route_trace_.is_open()) {
+    const std::lock_guard<std::mutex> lock(route_trace_mutex_);
+    route_trace_ << "{\"format\":\"gufo-expert-route-v1\","
+                 << "\"num_experts\":" << config().num_experts << ','
+                 << "\"experts_used\":" << config().num_experts_used << ','
+                 << "\"slots_per_layer\":" << expert_cache_->slots_per_layer()
+                 << "}\n";
+    if (!route_trace_) {
+      AssignError(error_msg, "failed to write expert route trace header");
+      return false;
+    }
+  }
+  if (route_trace_binary_.is_open()) {
+    const std::lock_guard<std::mutex> lock(route_trace_mutex_);
+    const std::uint16_t version = 1;
+    const std::uint16_t header_bytes = 32;
+    const std::uint32_t num_experts_u32 = config().num_experts;
+    const std::uint32_t experts_used = config().num_experts_used;
+    const std::uint32_t num_layers = static_cast<std::uint32_t>(layers.size());
+    const std::uint32_t flags = 0x3;
+    const std::uint64_t record_count = 0;
+    route_trace_binary_.write("GURT", 4);
+    route_trace_binary_.write(reinterpret_cast<const char*>(&version),
+                              sizeof(version));
+    route_trace_binary_.write(reinterpret_cast<const char*>(&header_bytes),
+                              sizeof(header_bytes));
+    route_trace_binary_.write(reinterpret_cast<const char*>(&num_experts_u32),
+                              sizeof(num_experts_u32));
+    route_trace_binary_.write(reinterpret_cast<const char*>(&experts_used),
+                              sizeof(experts_used));
+    route_trace_binary_.write(reinterpret_cast<const char*>(&num_layers),
+                              sizeof(num_layers));
+    route_trace_binary_.write(reinterpret_cast<const char*>(&flags),
+                              sizeof(flags));
+    route_trace_binary_.write(reinterpret_cast<const char*>(&record_count),
+                              sizeof(record_count));
+    route_trace_binary_.flush();
+    if (!route_trace_binary_) {
+      AssignError(error_msg, "failed to write binary routing trace header");
+      return false;
+    }
+  }
   std::clog << "expert_cache_prewarm slots_per_layer="
             << expert_cache_->slots_per_layer()
             << " bytes=" << warmup.bytes_read << " elapsed_ms="
@@ -2110,6 +2186,238 @@ bool Executor::PrefetchCandidates(
   return true;
 }
 
+void Executor::RecordShadowProbe(std::uint32_t layer, std::uint32_t rows,
+                                 std::uint32_t used) const noexcept {
+  if (!shadow_probe_enabled_ || layer >= shadow_probe_layers_.size() ||
+      rows == 0 || used == 0 || expert_ids_host_ == nullptr ||
+      expert_id_to_slot_host_ == nullptr) {
+    return;
+  }
+  const std::uint32_t num_experts = config().num_experts;
+  if (num_experts == 0 || num_experts > 512)
+    return;
+  auto& st = shadow_probe_layers_[layer];
+  const std::uint64_t pass = ++st.decode_passes;
+  if (rows >= 2)
+    ++st.multirow_passes;
+  st.row0_selections += used;
+  st.all_rows_selections += static_cast<std::uint64_t>(rows) * used;
+
+  const std::size_t id_count = static_cast<std::size_t>(rows) * used;
+  const std::int32_t* biased_base = expert_ids_host_;
+  const std::int32_t* raw_base = expert_ids_host_ + id_count;
+  const std::int32_t* slot_map =
+      expert_id_to_slot_host_ + static_cast<std::size_t>(layer) * num_experts;
+
+  std::array<std::uint8_t, 512> row0_overridden_nonres_set{};
+  std::array<std::uint8_t, 512> anyrow_overridden_nonres_set{};
+  std::array<std::uint8_t, 512> row0_sync_miss_set{};
+  std::array<std::uint8_t, 512> anyrow_sync_miss_set{};
+  std::array<std::uint8_t, 512> early_override_rows{};
+  std::array<std::uint8_t, 512> all_override_rows{};
+  // Best (lowest) unbiased raw-router rank at which the expert appeared while
+  // suppressed by the residency bonus. `raw_ids` is written in descending
+  // probability order, so slot 0 is the #1 raw expert.
+  std::array<std::uint8_t, 512> raw_rank_best;
+  raw_rank_best.fill(0xFF);
+
+  for (std::uint32_t r = 0; r < rows; ++r) {
+    const std::int32_t* b_row =
+        biased_base + static_cast<std::size_t>(r) * used;
+    const std::int32_t* u_row = raw_base + static_cast<std::size_t>(r) * used;
+    for (std::uint32_t s = 0; s < used; ++s) {
+      const std::int32_t be = b_row[s];
+      if (be >= 0 && static_cast<std::uint32_t>(be) < num_experts) {
+        if (slot_map[be] < 0) {
+          anyrow_sync_miss_set[static_cast<std::size_t>(be)] = 1;
+          if (r == 0)
+            row0_sync_miss_set[static_cast<std::size_t>(be)] = 1;
+        }
+      }
+    }
+    for (std::uint32_t s = 0; s < used; ++s) {
+      const std::int32_t ue = u_row[s];
+      if (ue < 0 || static_cast<std::uint32_t>(ue) >= num_experts)
+        continue;
+      bool in_biased = false;
+      for (std::uint32_t bs = 0; bs < used; ++bs) {
+        if (b_row[bs] == ue) {
+          in_biased = true;
+          break;
+        }
+      }
+      if (in_biased)
+        continue;
+      if (s < raw_rank_best[static_cast<std::size_t>(ue)])
+        raw_rank_best[static_cast<std::size_t>(ue)] =
+            static_cast<std::uint8_t>(s);
+      if (r == 0)
+        ++st.row0_overridden_any;
+      if (slot_map[ue] < 0) {
+        ++st.all_rows_overridden_nonres;
+        anyrow_overridden_nonres_set[static_cast<std::size_t>(ue)] = 1;
+        ++all_override_rows[static_cast<std::size_t>(ue)];
+        if (r <= 2)
+          ++early_override_rows[static_cast<std::size_t>(ue)];
+        if (r == 0) {
+          ++st.row0_overridden_nonres;
+          row0_overridden_nonres_set[static_cast<std::size_t>(ue)] = 1;
+        }
+      }
+    }
+  }
+
+  for (std::uint32_t e = 0; e < num_experts; ++e) {
+    const bool ov_any = anyrow_overridden_nonres_set[e] != 0;
+    const bool miss_any = anyrow_sync_miss_set[e] != 0;
+    const bool ov_r0 = row0_overridden_nonres_set[e] != 0;
+    const bool miss_r0 = row0_sync_miss_set[e] != 0;
+
+    // 1. Evaluate pending MTP quorum conversions from pass T-2 or T-1.
+    const bool q_early2 = early_override_rows[e] >= 2;
+    const bool q_all2 = all_override_rows[e] >= 2;
+    const bool q_all3 = all_override_rows[e] >= 3;
+    const std::uint64_t prior_any = st.last_override_pass_anyrow[e];
+    const bool w4_any = ov_any && prior_any != 0 && pass - prior_any <= 4;
+    const bool rule_ok[ShadowProbeLayer::kTriggerRules] = {
+        w4_any, q_early2 && w4_any, q_all3, q_all2 && w4_any};
+    const auto trigger_cell =
+        [&](std::uint32_t c) -> ShadowProbeLayer::TriggerCell& {
+      return st.trigger_cells[c / ShadowProbeLayer::kTriggerRules]
+                             [c % ShadowProbeLayer::kTriggerRules];
+    };
+    const auto check_quorum_conv =
+        [&](std::uint64_t& pending_pass, std::uint8_t& mask,
+            std::uint64_t& conv_ov, std::uint64_t& conv_miss,
+            std::uint64_t& conv_either) {
+          if (pending_pass == 0)
+            return;
+          if (pass - pending_pass > 2) {
+            pending_pass = 0;
+            mask = 0;
+            return;
+          }
+          if (ov_any && (mask & 1u) == 0) {
+            ++conv_ov;
+            if (mask == 0)
+              ++conv_either;
+            mask |= 1u;
+          }
+          if (miss_any && (mask & 2u) == 0) {
+            ++conv_miss;
+            if (mask == 0)
+              ++conv_either;
+            mask |= 2u;
+          }
+        };
+    check_quorum_conv(st.pending_q_early2_pass[e], st.pending_q_early2_mask[e],
+                      st.q_early2_conv_override, st.q_early2_conv_miss,
+                      st.q_early2_conv_either);
+    check_quorum_conv(st.pending_q_all2_pass[e], st.pending_q_all2_mask[e],
+                      st.q_all2_conv_override, st.q_all2_conv_miss,
+                      st.q_all2_conv_either);
+    check_quorum_conv(st.pending_q_all3_pass[e], st.pending_q_all3_mask[e],
+                      st.q_all3_conv_override, st.q_all3_conv_miss,
+                      st.q_all3_conv_either);
+
+    // 2. Check override -> sync cold miss within 4 decode passes.
+    if (miss_r0) {
+      ++st.row0_sync_misses;
+      if (st.last_override_pass_row0[e] != 0 &&
+          pass - st.last_override_pass_row0[e] <= 4) {
+        ++st.override_to_sync_miss_w4_row0;
+      }
+    }
+    if (miss_any) {
+      ++st.all_rows_sync_misses;
+      if (st.last_override_pass_anyrow[e] != 0 &&
+          pass - st.last_override_pass_anyrow[e] <= 4) {
+        ++st.override_to_sync_miss_w4_anyrow;
+      }
+      // Attribute telegraphed misses to trigger cells that fired in the
+      // previous 4 passes. Consuming the timestamp keeps each miss counted
+      // once per cell so `miss_hits / triggers` stays a true precision.
+      for (std::uint32_t c = 0; c < ShadowProbeLayer::kTriggerCells; ++c) {
+        const std::uint64_t last = st.trigger_last[c][e];
+        if (last != 0 && pass - last <= 4) {
+          ++trigger_cell(c).miss_hits;
+          st.trigger_last[c][e] = 0;
+        }
+      }
+    }
+
+    // 3. Cross-step streak and window-4 repeat on row 0.
+    if (ov_r0) {
+      const std::uint64_t prev = st.last_override_pass_row0[e];
+      if (prev != 0 && pass - prev <= 4) {
+        ++st.w4_repeats;
+        if (pass - prev > 1)
+          ++st.w4_nonconsec_repeats;
+      }
+      st.last_override_pass_row0[e] = pass;
+      const std::uint16_t cur = ++st.streak[e];
+      ++st.s1;
+      if (cur == 2)
+        ++st.s2;
+      else if (cur == 3)
+        ++st.s3;
+      else if (cur >= 4)
+        ++st.s4_plus;
+    } else {
+      st.streak[e] = 0;
+    }
+
+    if (ov_any)
+      st.last_override_pass_anyrow[e] = pass;
+
+    // 4. Arm new intra-batch MTP quorum events on this pass.
+    if (early_override_rows[e] >= 2) {
+      ++st.q_early2_events;
+      st.pending_q_early2_pass[e] = pass;
+      st.pending_q_early2_mask[e] = 0;
+    }
+    if (all_override_rows[e] >= 2) {
+      ++st.q_all2_events;
+      st.pending_q_all2_pass[e] = pass;
+      st.pending_q_all2_mask[e] = 0;
+    }
+    if (all_override_rows[e] >= 3) {
+      ++st.q_all3_events;
+      st.pending_q_all3_pass[e] = pass;
+      st.pending_q_all3_mask[e] = 0;
+    }
+
+    // 5. Score candidate shadow-prefetch trigger rules. Rank index `ri`
+    // admits unbiased raw slots `0..kTriggerRanks[ri]`.
+    if (ov_any && (st.trigger_prev_mask[e] & 0xFFFFFu) != 0) {
+      for (std::uint32_t c = 0; c < ShadowProbeLayer::kTriggerCells; ++c) {
+        if ((st.trigger_prev_mask[e] & (1u << c)) != 0)
+          ++trigger_cell(c).next_pass_repeat;
+      }
+    }
+    std::uint32_t mask = 0;
+    if (ov_any && raw_rank_best[e] != 0xFF) {
+      constexpr std::uint32_t kRanks[ShadowProbeLayer::kTriggerRanks] = {
+          1, 2, 3, 4, 9};
+      const std::uint8_t rank = raw_rank_best[e];
+      for (std::uint32_t ri = 0; ri < ShadowProbeLayer::kTriggerRanks; ++ri) {
+        if (rank > kRanks[ri])
+          continue;
+        for (std::uint32_t rule = 0; rule < ShadowProbeLayer::kTriggerRules;
+             ++rule) {
+          if (!rule_ok[rule])
+            continue;
+          const std::uint32_t c = ri * ShadowProbeLayer::kTriggerRules + rule;
+          ++trigger_cell(c).triggers;
+          st.trigger_last[c][e] = pass;
+          mask |= 1u << c;
+        }
+      }
+    }
+    st.trigger_prev_mask[e] = mask;
+  }
+}
+
 void Executor::RecordShadowCandidates(std::uint32_t layer, std::uint32_t rows,
                                       std::uint32_t used) const noexcept {
   if (options_.shadow_prefetch_streak == 0 || prefill_phase ||
@@ -2234,6 +2542,144 @@ void Executor::AppendShadowPrediction(
   }
   if (consume)
     candidates.count = 0;
+}
+
+std::string Executor::ShadowProbeReport() const {
+  if (!shadow_probe_enabled_ || shadow_probe_layers_.empty())
+    return {};
+  ShadowProbeLayer tot{};
+  for (const auto& l : shadow_probe_layers_) {
+    tot.decode_passes = std::max(tot.decode_passes, l.decode_passes);
+    tot.multirow_passes = std::max(tot.multirow_passes, l.multirow_passes);
+    tot.row0_selections += l.row0_selections;
+    tot.all_rows_selections += l.all_rows_selections;
+    tot.row0_overridden_any += l.row0_overridden_any;
+    tot.row0_overridden_nonres += l.row0_overridden_nonres;
+    tot.all_rows_overridden_nonres += l.all_rows_overridden_nonres;
+    tot.row0_sync_misses += l.row0_sync_misses;
+    tot.all_rows_sync_misses += l.all_rows_sync_misses;
+    tot.s1 += l.s1;
+    tot.s2 += l.s2;
+    tot.s3 += l.s3;
+    tot.s4_plus += l.s4_plus;
+    tot.w4_repeats += l.w4_repeats;
+    tot.w4_nonconsec_repeats += l.w4_nonconsec_repeats;
+    tot.override_to_sync_miss_w4_row0 += l.override_to_sync_miss_w4_row0;
+    tot.override_to_sync_miss_w4_anyrow += l.override_to_sync_miss_w4_anyrow;
+    tot.q_early2_events += l.q_early2_events;
+    tot.q_all2_events += l.q_all2_events;
+    tot.q_all3_events += l.q_all3_events;
+    tot.q_early2_conv_override += l.q_early2_conv_override;
+    tot.q_early2_conv_miss += l.q_early2_conv_miss;
+    tot.q_early2_conv_either += l.q_early2_conv_either;
+    tot.q_all2_conv_override += l.q_all2_conv_override;
+    tot.q_all2_conv_miss += l.q_all2_conv_miss;
+    tot.q_all2_conv_either += l.q_all2_conv_either;
+    tot.q_all3_conv_override += l.q_all3_conv_override;
+    tot.q_all3_conv_miss += l.q_all3_conv_miss;
+    tot.q_all3_conv_either += l.q_all3_conv_either;
+    for (std::uint32_t ri = 0; ri < ShadowProbeLayer::kTriggerRanks; ++ri) {
+      for (std::uint32_t rule = 0; rule < ShadowProbeLayer::kTriggerRules;
+           ++rule) {
+        const auto& src = l.trigger_cells[ri][rule];
+        auto& dst = tot.trigger_cells[ri][rule];
+        dst.triggers += src.triggers;
+        dst.miss_hits += src.miss_hits;
+        dst.next_pass_repeat += src.next_pass_repeat;
+      }
+    }
+  }
+  const auto pct = [](std::uint64_t num, std::uint64_t den) -> double {
+    return den != 0
+               ? (100.0 * static_cast<double>(num) / static_cast<double>(den))
+               : 0.0;
+  };
+  std::ostringstream out;
+  out << std::fixed << std::setprecision(2) << "shadow_override_probe\n"
+      << "  decode_passes_per_layer:        " << tot.decode_passes
+      << " (multirow=" << tot.multirow_passes << ")\n"
+      << "  row0_selections:                " << tot.row0_selections << '\n'
+      << "  all_rows_selections:            " << tot.all_rows_selections << '\n'
+      << "  row0_overridden_nonres:         " << tot.row0_overridden_nonres
+      << " (" << pct(tot.row0_overridden_nonres, tot.row0_selections) << "%)\n"
+      << "  all_rows_overridden_nonres:     " << tot.all_rows_overridden_nonres
+      << " (" << pct(tot.all_rows_overridden_nonres, tot.all_rows_selections)
+      << "%)\n"
+      << "  cross_step_streaks_row0:        s1=" << tot.s1 << " s2=" << tot.s2
+      << " (" << pct(tot.s2, tot.s1) << "%) s3=" << tot.s3 << " ("
+      << pct(tot.s3, tot.s1) << "%) s4+=" << tot.s4_plus << " ("
+      << pct(tot.s4_plus, tot.s1) << "%)\n"
+      << "  cross_step_window4_row0:        total=" << tot.w4_repeats << " ("
+      << pct(tot.w4_repeats, tot.s1)
+      << "%) non_consec=" << tot.w4_nonconsec_repeats << " ("
+      << pct(tot.w4_nonconsec_repeats, tot.s1) << "%)\n"
+      << "  override_to_sync_miss_w4_row0:  "
+      << tot.override_to_sync_miss_w4_row0 << " / " << tot.row0_sync_misses
+      << " (" << pct(tot.override_to_sync_miss_w4_row0, tot.row0_sync_misses)
+      << "%)\n"
+      << "  override_to_sync_miss_w4_any:   "
+      << tot.override_to_sync_miss_w4_anyrow << " / "
+      << tot.all_rows_sync_misses << " ("
+      << pct(tot.override_to_sync_miss_w4_anyrow, tot.all_rows_sync_misses)
+      << "%)\n"
+      << "  mtp_quorum_early_r0_2_ge2:      events=" << tot.q_early2_events
+      << " next2_override=" << tot.q_early2_conv_override << " ("
+      << pct(tot.q_early2_conv_override, tot.q_early2_events)
+      << "%) next2_sync_miss=" << tot.q_early2_conv_miss << " ("
+      << pct(tot.q_early2_conv_miss, tot.q_early2_events)
+      << "%) next2_either=" << tot.q_early2_conv_either << " ("
+      << pct(tot.q_early2_conv_either, tot.q_early2_events) << "%)\n"
+      << "  mtp_quorum_all_rows_ge2:        events=" << tot.q_all2_events
+      << " next2_override=" << tot.q_all2_conv_override << " ("
+      << pct(tot.q_all2_conv_override, tot.q_all2_events)
+      << "%) next2_sync_miss=" << tot.q_all2_conv_miss << " ("
+      << pct(tot.q_all2_conv_miss, tot.q_all2_events)
+      << "%) next2_either=" << tot.q_all2_conv_either << " ("
+      << pct(tot.q_all2_conv_either, tot.q_all2_events) << "%)\n"
+      << "  mtp_quorum_all_rows_ge3:        events=" << tot.q_all3_events
+      << " next2_override=" << tot.q_all3_conv_override << " ("
+      << pct(tot.q_all3_conv_override, tot.q_all3_events)
+      << "%) next2_sync_miss=" << tot.q_all3_conv_miss << " ("
+      << pct(tot.q_all3_conv_miss, tot.q_all3_events)
+      << "%) next2_either=" << tot.q_all3_conv_either << " ("
+      << pct(tot.q_all3_conv_either, tot.q_all3_events) << "%)\n"
+      << "  shadow_trigger_grid (per-cell recall vs tele_any="
+      << tot.override_to_sync_miss_w4_anyrow
+      << "; trig/pass counts events per decode pass over all layers):\n";
+  {
+    constexpr const char* kRuleNames[ShadowProbeLayer::kTriggerRules] = {
+        "w4_any", "q_e2&w4", "q_all3", "q_all2&w4"};
+    constexpr std::uint32_t kRanks[ShadowProbeLayer::kTriggerRanks] = {1, 2, 3,
+                                                                       4, 9};
+    for (std::uint32_t rule = 0; rule < ShadowProbeLayer::kTriggerRules;
+         ++rule) {
+      out << "    rule=" << kRuleNames[rule] << '\n';
+      for (std::uint32_t ri = 0; ri < ShadowProbeLayer::kTriggerRanks; ++ri) {
+        const auto& cell = tot.trigger_cells[ri][rule];
+        out << "      R<=" << kRanks[ri] << "  triggers=" << cell.triggers
+            << " ("
+            << (tot.decode_passes != 0
+                    ? static_cast<double>(cell.triggers) /
+                          static_cast<double>(tot.decode_passes)
+                    : 0.0)
+            << "/pass) recall="
+            << pct(cell.miss_hits, tot.override_to_sync_miss_w4_anyrow)
+            << "% precision=" << pct(cell.miss_hits, cell.triggers)
+            << "% next_pass_repeat="
+            << pct(cell.next_pass_repeat, cell.triggers) << "%\n";
+      }
+    }
+  }
+  out << "  per_layer (s1/s2/w4/q_e2/q_a2/q_a3/miss_w4_any/misses_any):";
+  for (std::size_t i = 0; i < shadow_probe_layers_.size(); ++i) {
+    const auto& l = shadow_probe_layers_[i];
+    out << " L" << i << '=' << l.s1 << '/' << l.s2 << '/' << l.w4_repeats << '/'
+        << l.q_early2_events << '/' << l.q_all2_events << '/' << l.q_all3_events
+        << '/' << l.override_to_sync_miss_w4_anyrow << '/'
+        << l.all_rows_sync_misses;
+  }
+  out << '\n';
+  return out.str();
 }
 
 std::string Executor::ShadowPrefetchReport() const {
@@ -2365,6 +2811,140 @@ void Executor::SubmitLookaheadPrefetch(
   }
 }
 
+bool Executor::WriteRouteTrace(std::uint32_t layer, bool prefill,
+                               std::uint32_t rows, std::uint32_t experts_used,
+                               std::span<const std::int32_t> expert_ids,
+                               std::span<const std::uint32_t> windows,
+                               std::span<const RouteTracePass> passes,
+                               std::span<const std::int32_t> desk_experts,
+                               std::span<const std::int32_t> resident_experts,
+                               std::string* error_msg) const {
+  if (!route_trace_.is_open() && !route_trace_binary_.is_open())
+    return true;
+  if (experts_used == 0 ||
+      static_cast<std::size_t>(rows) >
+          std::numeric_limits<std::size_t>::max() / experts_used ||
+      expert_ids.size() != static_cast<std::size_t>(rows) * experts_used) {
+    AssignError(error_msg, "expert route trace record has invalid dimensions");
+    return false;
+  }
+  std::uint64_t window_rows = 0;
+  for (const std::uint32_t count : windows)
+    window_rows += count;
+  if (window_rows != rows) {
+    AssignError(error_msg, "expert route trace window sizes do not match rows");
+    return false;
+  }
+
+  const std::lock_guard<std::mutex> lock(route_trace_mutex_);
+  if (route_trace_.is_open()) {
+    route_trace_ << "{\"layer\":" << layer << ",\"phase\":\""
+                 << (prefill ? "prefill" : "decode") << "\",\"rows\":" << rows
+                 << ",\"used\":" << experts_used << ",\"windows\":[";
+    for (std::size_t i = 0; i < windows.size(); ++i) {
+      if (i != 0)
+        route_trace_ << ',';
+      route_trace_ << windows[i];
+    }
+    route_trace_ << "],\"ids\":[";
+    for (std::size_t i = 0; i < expert_ids.size(); ++i) {
+      if (i != 0)
+        route_trace_ << ',';
+      route_trace_ << expert_ids[i];
+    }
+    route_trace_ << "],\"passes\":[";
+    for (std::size_t i = 0; i < passes.size(); ++i) {
+      if (i != 0)
+        route_trace_ << ',';
+      route_trace_ << "{\"first\":" << passes[i].first_row
+                   << ",\"rows\":" << passes[i].rows << ",\"ids\":[";
+      for (std::size_t j = 0; j < passes[i].experts.size(); ++j) {
+        if (j != 0)
+          route_trace_ << ',';
+        route_trace_ << passes[i].experts[j];
+      }
+      route_trace_ << "]}";
+    }
+    route_trace_ << "],\"desk\":[";
+    for (std::size_t i = 0; i < desk_experts.size(); ++i) {
+      if (i != 0)
+        route_trace_ << ',';
+      route_trace_ << desk_experts[i];
+    }
+    route_trace_ << "],\"resident\":[";
+    for (std::size_t i = 0; i < resident_experts.size(); ++i) {
+      if (i != 0)
+        route_trace_ << ',';
+      route_trace_ << resident_experts[i];
+    }
+    route_trace_ << "]}\n";
+    route_trace_.flush();
+    if (!route_trace_) {
+      AssignError(error_msg, "failed while writing expert route trace");
+      return false;
+    }
+  }
+
+  if (route_trace_binary_.is_open()) {
+    const auto write_pod = [&](const auto& value) {
+      route_trace_binary_.write(reinterpret_cast<const char*>(&value),
+                                sizeof(value));
+    };
+    std::uint64_t payload_bytes =
+        static_cast<std::uint64_t>(windows.size()) * 4 +
+        static_cast<std::uint64_t>(expert_ids.size()) * 4 +
+        static_cast<std::uint64_t>(desk_experts.size()) * 4 +
+        static_cast<std::uint64_t>(resident_experts.size()) * 4;
+    for (const auto& pass : passes)
+      payload_bytes += 16 + static_cast<std::uint64_t>(pass.experts.size()) * 4;
+    const std::uint32_t record_seq = route_record_seq_++;
+    const std::uint32_t forward_seq = route_forward_seq_;
+    const std::uint16_t record_kind = passes.empty() ? 0 : 1;
+    const std::uint16_t layer16 = static_cast<std::uint16_t>(layer);
+    const std::uint32_t phase = prefill ? 1 : 0;
+    const std::uint32_t slots =
+        expert_cache_ != nullptr ? expert_cache_->slots_for_layer(layer) : 0;
+    const std::uint32_t reserved = 0;
+    write_pod(record_seq);
+    write_pod(forward_seq);
+    write_pod(record_kind);
+    write_pod(layer16);
+    write_pod(phase);
+    write_pod(rows);
+    write_pod(experts_used);
+    write_pod(slots);
+    write_pod(static_cast<std::uint32_t>(windows.size()));
+    write_pod(static_cast<std::uint32_t>(expert_ids.size()));
+    write_pod(static_cast<std::uint32_t>(passes.size()));
+    write_pod(static_cast<std::uint32_t>(desk_experts.size()));
+    write_pod(static_cast<std::uint32_t>(resident_experts.size()));
+    write_pod(static_cast<std::uint32_t>(payload_bytes));
+    write_pod(reserved);
+    for (const std::uint32_t count : windows)
+      write_pod(count);
+    for (const std::int32_t expert : expert_ids)
+      write_pod(expert);
+    for (const auto& pass : passes) {
+      write_pod(pass.first_row);
+      write_pod(pass.rows);
+      write_pod(static_cast<std::uint32_t>(pass.experts.size()));
+      write_pod(reserved);
+      for (const std::int32_t expert : pass.experts)
+        write_pod(expert);
+    }
+    for (const std::int32_t expert : desk_experts)
+      write_pod(expert);
+    for (const std::int32_t expert : resident_experts)
+      write_pod(expert);
+    route_trace_binary_.flush();
+    if (!route_trace_binary_) {
+      AssignError(error_msg, "failed while writing binary routing trace");
+      return false;
+    }
+  }
+  return true;
+}
+
 bool Executor::StreamedMoeRows(const DeviceLayer& layer, const float* x,
                                float* out, std::uint32_t rows,
                                std::string* error_msg,
@@ -2424,8 +3004,12 @@ bool Executor::StreamedMoeRows(const DeviceLayer& layer, const float* x,
                   "router ID window exceeds pinned staging capacity");
     return false;
   }
-  if (capture_shadow_raw && options_.shadow_prefetch_streak > 0)
-    RecordShadowCandidates(layer.layer_index, rows, used);
+  if (capture_shadow_raw) {
+    if (shadow_probe_enabled_)
+      RecordShadowProbe(layer.layer_index, rows, used);
+    if (options_.shadow_prefetch_streak > 0)
+      RecordShadowCandidates(layer.layer_index, rows, used);
+  }
 
   const Scratch base = s_;
   DeviceLayer resident_layer = Layer(layer.layer_index);
@@ -2445,6 +3029,7 @@ bool Executor::StreamedMoeRows(const DeviceLayer& layer, const float* x,
                                    error_msg, lookahead);
   }
 
+  std::vector<std::uint32_t> route_windows;
   for (std::uint32_t first = 0; first < rows;) {
     const std::uint32_t available =
         expert_cache_->demand_slots_available(layer.layer_index);
@@ -2502,6 +3087,7 @@ bool Executor::StreamedMoeRows(const DeviceLayer& layer, const float* x,
             : fallback_rows;
     const std::uint32_t rows_per_window =
         fitting_rows != 0 ? fitting_rows : bounded_fallback;
+    route_windows.push_back(rows_per_window);
     const std::size_t window_ids =
         static_cast<std::size_t>(rows_per_window) * used;
     const std::size_t future_id_count =
@@ -2606,6 +3192,13 @@ bool Executor::StreamedMoeRows(const DeviceLayer& layer, const float* x,
                         defer_epilogue);
         return true;
       })) {
+    UseScratch(base);
+    return false;
+  }
+  if (!WriteRouteTrace(
+          layer.layer_index, prefill_phase, rows, used,
+          std::span<const std::int32_t>(expert_ids_host_, id_count),
+          route_windows, {}, {}, {}, error_msg)) {
     UseScratch(base);
     return false;
   }
@@ -2742,6 +3335,7 @@ bool Executor::StreamedMoeRowsDeskRoom(
   const std::size_t prefetch_slots = room_plan.prefetch_slots;
   const std::size_t room_compute_slots = room_plan.compute_slots;
   std::vector<std::uint8_t> selected(c.num_experts, 0);
+  std::vector<RouteTracePass> route_passes;
   const std::size_t pair_count = static_cast<std::size_t>(rows) * used;
   const auto* group_ids = expert_ids_host_;
   auto* pair_slots = expert_slot_ids_host_;
@@ -2760,6 +3354,9 @@ bool Executor::StreamedMoeRowsDeskRoom(
       expert_cache_->Release(layer.layer_index);
       return false;
     }
+    route_passes.push_back(
+        {0, rows,
+         std::vector<std::int32_t>(pass_routes.begin(), pass_routes.end())});
     for (const auto expert : pass_experts)
       selected[static_cast<std::uint32_t>(expert)] = 1;
     // Rows owned by another pass stay -1: RoutedCompact, ExpertCounts and the
@@ -2913,6 +3510,16 @@ bool Executor::StreamedMoeRowsDeskRoom(
         MoeEpilogueRows(out, rows, WmmaExperts(resident_layer, rows));
         return true;
       })) {
+    UseScratch(base);
+    return false;
+  }
+  const std::array<std::uint32_t, 1> route_windows{rows};
+  if (!WriteRouteTrace(
+          layer.layer_index, true, rows, used,
+          std::span<const std::int32_t>(expert_ids_host_,
+                                        static_cast<std::size_t>(rows) * used),
+          route_windows, route_passes, desk_keep, resident_experts,
+          error_msg)) {
     UseScratch(base);
     return false;
   }
@@ -5036,9 +5643,9 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
   // A streamed layer selects through the residency bonus and may export raw
   // ids for the route trace; the fused launch implements neither.
   const bool fused =
-      !l.experts_streamed && residency == nullptr && raw_ids_device == nullptr &&
-      l.router.format_state == nullptr && !MatrixRows(n_tokens) &&
-      l.router.rows == c.num_experts + 1 &&
+      !l.experts_streamed && residency == nullptr &&
+      raw_ids_device == nullptr && l.router.format_state == nullptr &&
+      !MatrixRows(n_tokens) && l.router.rows == c.num_experts + 1 &&
       (l.router.type == GgmlType::kF32 || l.router.type == GgmlType::kF16 ||
        l.router.type == GgmlType::kBF16) &&
       RouterFused(l.router.data, SmallType(l.router.type), x, s_.router, s_.ids,
@@ -5719,6 +6326,7 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   }
   if (speculative)
     BeginSpeculativeDemandTelemetry(n);
+  ++route_forward_seq_;
   // A wide pass runs on the wide scratch set; ReleaseWidePasses() leaves it
   // mapped until the pass is done.
   struct WidePassScope {
@@ -6195,9 +6803,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       moe_defer_ok_ = !prefill_phase && next_norm != nullptr &&
                       il + 1 < end_layer &&
                       FusedMixer(layers[il + 1].hc_attn, rows);
-      const bool moe_ok =
-          mixed_ok && Moe(l, s_.mixed, s_.block_out, rows, error_msg, false,
-                          s_.res);
+      const bool moe_ok = mixed_ok && Moe(l, s_.mixed, s_.block_out, rows,
+                                          error_msg, false, s_.res);
       moe_defer_ok_ = false;
       if (!moe_ok) {
         moe_vec_pending_ = false;

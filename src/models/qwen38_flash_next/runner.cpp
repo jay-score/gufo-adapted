@@ -987,6 +987,10 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
   }
   const std::uint32_t prefetch_layers_ahead =
       prefetch_opt ? static_cast<std::uint32_t>(*prefetch_opt) : 2U;
+  const std::string dump_routing_path =
+      ext::FindOption<std::string>(po, "--dump-routing")
+          ? *ext::FindOption<std::string>(po, "--dump-routing")
+          : std::string{};
   if (core_opt && (*core_opt < 0 ||
                    *core_opt > std::numeric_limits<std::uint32_t>::max())) {
     if (error)
@@ -1031,6 +1035,7 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
                   : DecodeConcurrencyForSessions(options.session_count),
           .rope_scaling = rope_scaling,
           .prefetch_layers_ahead = prefetch_layers_ahead,
+          .dump_routing_path = dump_routing_path,
           .reserve_vision_session_bytes =
               memory_budget_gb <= 0.0 || !options.vision_model_path.empty(),
       },

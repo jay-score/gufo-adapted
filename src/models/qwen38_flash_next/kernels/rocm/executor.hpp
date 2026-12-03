@@ -10,8 +10,10 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <fstream>
 #include <functional>
 #include <gufo/ext/experimental/host_allocations.hpp>
+#include <gufo/ext/experimental/moe_streaming.hpp>
 #include <gufo/ext/experimental/state_memory.hpp>
 #include <gufo/ext/families/qwen/kernels/ops/token.hpp>
 #include <gufo/ext/families/qwen/vision/device_input.hpp>
@@ -33,7 +35,6 @@
 #include "src/models/qwen38_flash_next/mtp_sampling.hpp"
 #include "src/models/qwen38_flash_next/ngram.hpp"
 #include "src/models/qwen38_flash_next/stages.hpp"
-#include <gufo/ext/experimental/moe_streaming.hpp>
 
 namespace gufo::models::qwen38_flash_next::rocm {
 class Executor;
@@ -352,6 +353,10 @@ public:
     std::uint32_t shadow_prefetch_streak{0};
     /// Highest unbiased raw-router rank eligible for shadow prefetch.
     std::uint32_t shadow_prefetch_max_rank{1};
+    /// Optional JSON expert-route trace path (or GUFO_EXPERT_ROUTE_TRACE).
+    std::string route_trace_path;
+    /// Optional binary GURT expert-routing trace path.
+    std::string dump_routing_path;
     /// Per-layer slot counts; empty keeps the uniform cache.
     std::vector<std::uint32_t> cache_slot_profile;
     /// Per-layer stages (stages.hpp); null runs the GGUF defaults. Must
@@ -402,6 +407,8 @@ public:
   [[nodiscard]] std::size_t ExpertCacheBytes() const noexcept;
   [[nodiscard]] std::uint32_t ExpertCacheSlots() const noexcept;
   [[nodiscard]] std::string ShadowPrefetchReport() const;
+  /// GUFO_SHADOW_PROBE counters; empty when the probe is disabled.
+  [[nodiscard]] std::string ShadowProbeReport() const;
   /// Scratch this executor allocated, including the frozen QFN workspace.
   [[nodiscard]] std::size_t ScratchBytes() const noexcept;
 
@@ -723,6 +730,20 @@ private:
   friend struct ExecutorTestAccess;  // capture failure injection in GPU tests
   friend class ext::qwen::flash_next::DefaultStages;
   Executor() = default;
+
+  struct RouteTracePass {
+    std::uint32_t first_row{0};
+    std::uint32_t rows{0};
+    std::vector<std::int32_t> experts;
+  };
+  [[nodiscard]] bool WriteRouteTrace(
+      std::uint32_t layer, bool prefill, std::uint32_t rows,
+      std::uint32_t experts_used, std::span<const std::int32_t> expert_ids,
+      std::span<const std::uint32_t> windows,
+      std::span<const RouteTracePass> passes,
+      std::span<const std::int32_t> desk_experts,
+      std::span<const std::int32_t> resident_experts,
+      std::string* error_msg) const;
 
   /// One session's state as the core allocates it (mem::SessionState), and
   /// the buffer each of the session's pointers takes. Linear layers use
@@ -1101,6 +1122,63 @@ private:
   mutable std::size_t expert_ids_capacity_{0};
   mutable hipEvent_t expert_ids_ready_{nullptr};
   mutable bool shadow_raw_ids_enabled_{false};
+  mutable bool shadow_probe_enabled_{false};
+  struct ShadowProbeLayer {
+    std::uint64_t decode_passes{0};
+    std::uint64_t multirow_passes{0};
+    std::uint64_t row0_selections{0};
+    std::uint64_t all_rows_selections{0};
+    std::uint64_t row0_overridden_any{0};
+    std::uint64_t row0_overridden_nonres{0};
+    std::uint64_t all_rows_overridden_nonres{0};
+    std::uint64_t row0_sync_misses{0};
+    std::uint64_t all_rows_sync_misses{0};
+    std::uint64_t s1{0};
+    std::uint64_t s2{0};
+    std::uint64_t s3{0};
+    std::uint64_t s4_plus{0};
+    std::uint64_t w4_repeats{0};
+    std::uint64_t w4_nonconsec_repeats{0};
+    std::uint64_t override_to_sync_miss_w4_row0{0};
+    std::uint64_t override_to_sync_miss_w4_anyrow{0};
+    std::uint64_t q_early2_events{0};
+    std::uint64_t q_all2_events{0};
+    std::uint64_t q_all3_events{0};
+    std::uint64_t q_early2_conv_override{0};
+    std::uint64_t q_early2_conv_miss{0};
+    std::uint64_t q_early2_conv_either{0};
+    std::uint64_t q_all2_conv_override{0};
+    std::uint64_t q_all2_conv_miss{0};
+    std::uint64_t q_all2_conv_either{0};
+    std::uint64_t q_all3_conv_override{0};
+    std::uint64_t q_all3_conv_miss{0};
+    std::uint64_t q_all3_conv_either{0};
+    std::array<std::uint16_t, 512> streak{};
+    std::array<std::uint64_t, 512> last_override_pass_row0{};
+    std::array<std::uint64_t, 512> last_override_pass_anyrow{};
+    std::array<std::uint64_t, 512> pending_q_early2_pass{};
+    std::array<std::uint8_t, 512> pending_q_early2_mask{};
+    std::array<std::uint64_t, 512> pending_q_all2_pass{};
+    std::array<std::uint8_t, 512> pending_q_all2_mask{};
+    std::array<std::uint64_t, 512> pending_q_all3_pass{};
+    std::array<std::uint8_t, 512> pending_q_all3_mask{};
+    static constexpr std::uint32_t kTriggerRanks = 5;
+    static constexpr std::uint32_t kTriggerRules = 4;
+    static constexpr std::uint32_t kTriggerCells =
+        kTriggerRanks * kTriggerRules;
+    struct TriggerCell {
+      std::uint64_t triggers{0};
+      std::uint64_t miss_hits{0};
+      std::uint64_t next_pass_repeat{0};
+    };
+    std::array<std::array<TriggerCell, kTriggerRules>, kTriggerRanks>
+        trigger_cells{};
+    std::array<std::array<std::uint64_t, 512>, kTriggerCells> trigger_last{};
+    std::array<std::uint32_t, 512> trigger_prev_mask{};
+  };
+  mutable std::vector<ShadowProbeLayer> shadow_probe_layers_;
+  void RecordShadowProbe(std::uint32_t layer, std::uint32_t rows,
+                         std::uint32_t used) const noexcept;
   /// The pass's token row base (s_.tokens when the pass starts), so a
   /// streamed window can find its host token rows.
   mutable const std::int32_t* pass_tokens_base_{nullptr};
@@ -1194,6 +1272,11 @@ private:
   hipEvent_t counts_ready_{nullptr};
   hipblasHandle_t blas_{nullptr};
   std::unique_ptr<BlasLt> blaslt_;
+  mutable std::mutex route_trace_mutex_;
+  mutable std::ofstream route_trace_;
+  mutable std::ofstream route_trace_binary_;
+  mutable std::uint32_t route_record_seq_{0};
+  mutable std::uint32_t route_forward_seq_{0};
 
   // Scratch, sized for max_batch tokens. Names follow reference.cpp.
   struct Scratch {
