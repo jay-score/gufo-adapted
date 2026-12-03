@@ -54,11 +54,17 @@ The container listens on `127.0.0.1:${GUFO_PORT:-8080}` and mounts
 - Uses prefix depths `N_DEPTH_53` (default `32768`) and `N_DEPTH_36` (default
   `16384`); override `N_PROMPT`, `N_GEN`, or both depths in `.env`.
 - Reports prefill (`pp`) and generation (`tg`) tokens/s, expert-cache hit
-  percentage, prefetch-in-time percentage, and hard-stall milliseconds.
+  percentage, prefetch-in-time percentage, hard-stall milliseconds, and the
+  shadow-prefetch queued/submitted counters.
 - Compares the greedy `output_sha256` **per budget**: prefetch off must equal
   prefetch on at 53.5 GiB, and separately at 36 GiB. Prefix depths differ
   between the budgets, so hashes are not compared across budgets.
+- With `CACHE_ROUTER_BONUS=0`, every repetition in a run must return the same
+  greedy hash; a mismatch fails the run. With a positive bonus, warm-cache
+  repetitions may route differently, so the script warns and compares the
+  first repetition's hash across prefetch off/on.
 - Writes `results/bench-<UTC timestamp>.md` and `.tsv`.
 
-The script exits non-zero on a benchmark failure, a missing hash, repeated
-greedy hashes that disagree, or a per-budget off/on mismatch.
+The script exits non-zero on a benchmark failure, a missing hash, a greedy
+hash mismatch across repetitions when the residency bonus is disabled, or a
+per-budget off/on mismatch.
