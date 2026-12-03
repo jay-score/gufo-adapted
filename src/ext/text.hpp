@@ -702,6 +702,9 @@ public:
     (void)state;
     return {};
   }
+  /// SSD cache and shadow-prefetch telemetry; empty when SSD streaming is off.
+  /// Reading the report never changes execution or request output.
+  [[nodiscard]] virtual std::string SsdStatsReport() const { return {}; }
   virtual void PrepareBatchExecution(TextRunnerState& state) const {
     (void)state;
   }
