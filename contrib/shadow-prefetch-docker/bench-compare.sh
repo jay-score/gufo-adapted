@@ -129,6 +129,7 @@ run_case() {
       --n-prompt "$N_PROMPT" --n-gen "$N_GEN" --n-depth "$depth" \
       --repetitions "$REPETITIONS" --temperature 0 --verbose \
       --memory-budget-gb "$budget" \
+      --mtp-verify-acceptance-floor "${MTP_VERIFY_ACCEPTANCE_FLOOR:-0.15}" \
       --cache-slot-profile "$CACHE_SLOT_PROFILE" \
       --cache-router-bonus "$CACHE_ROUTER_BONUS" \
       --cache-prior-bias "$CACHE_PRIOR_BIAS" \
