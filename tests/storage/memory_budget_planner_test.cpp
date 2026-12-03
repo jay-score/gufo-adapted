@@ -137,7 +137,7 @@ void TestHostHeadroom() {
   std::string error;
   Check(gufo::storage::PlanMemoryBudget(inputs, &plan, &error),
         "host-unconstrained budget should plan");
-  Check(plan.host_expert_limit_bytes == 33 * kGiB + kGiB / 8 &&
+  Check(plan.host_expert_limit_bytes == 32 * kGiB + kGiB / 8 &&
             plan.expert_cache_bytes == 24 * kGiB + kGiB / 8,
         "ample host memory does not reduce the budgeted expert cache");
   Check(plan.has_host_available &&
@@ -148,7 +148,7 @@ void TestHostHeadroom() {
   constrained.host_available_bytes = 20 * kGiB;
   Check(gufo::storage::PlanMemoryBudget(constrained, &plan, &error),
         "host-constrained budget should plan");
-  Check(plan.host_expert_limit_bytes == 13 * kGiB + kGiB / 8 &&
+  Check(plan.host_expert_limit_bytes == 12 * kGiB + kGiB / 8 &&
             plan.expert_cache_bytes == plan.host_expert_limit_bytes,
         "host headroom clamps the expert cache when memory is short");
 

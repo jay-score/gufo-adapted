@@ -145,7 +145,8 @@ bool PlanMemoryBudget(const MemoryBudgetInputs& inputs, MemoryBudgetPlan* plan,
     // expert cache is committed, not against the configured budget: a tight
     // budget that leaves ample host memory keeps its full expert cache.
     std::size_t pending_host = inputs.host_reserve_bytes;
-    if (!Add(pending_host, inputs.kv_reserved_bytes, &pending_host) ||
+    if (!Add(pending_host, inputs.scratch_bytes, &pending_host) ||
+        !Add(pending_host, inputs.kv_reserved_bytes, &pending_host) ||
         !Add(pending_host, inputs.reader_scratch_bytes, &pending_host) ||
         !Add(pending_host, inputs.continuation_cache_bytes, &pending_host) ||
         !Add(pending_host, inputs.ple_shelf_bytes, &pending_host)) {
