@@ -39,7 +39,11 @@
         in
         assert builtins.match "[0-9]+\\.[0-9]+\\.[0-9]+" value != null;
         value;
-      revision = self.shortRev or self.dirtyShortRev or "dirty";
+      revision =
+        let
+          fromEnv = builtins.getEnv "GUFO_REVISION";
+        in
+        if fromEnv != "" then fromEnv else self.shortRev or self.dirtyShortRev or "dirty";
 
       # Reuse the cached ROCm closure, including its matching compiler/runtime.
       # Python and general dependencies stay on the nixos-unstable input.
