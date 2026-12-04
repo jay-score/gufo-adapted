@@ -74,10 +74,30 @@ unique_hash() {
 }
 
 [[ -n "${MODEL_PATH:-}" ]] || fail "MODEL_PATH is empty"
-[[ -n "${MTP_MODEL_PATH:-}" ]] || fail "MTP_MODEL_PATH is empty"
 [[ -r "$MODEL_PATH" ]] || fail "model is not readable: $MODEL_PATH"
-[[ -r "$MTP_MODEL_PATH" ]] || fail "MTP model is not readable: $MTP_MODEL_PATH"
 command -v gufo >/dev/null 2>&1 || fail "gufo is not on PATH"
+
+SPECULATIVE="${SPECULATIVE:-mtp}"
+DRAFT_ARGS=()
+case "$SPECULATIVE" in
+  mtp)
+    [[ -n "${MTP_MODEL_PATH:-}" ]] || fail "MTP_MODEL_PATH is empty"
+    [[ -r "$MTP_MODEL_PATH" ]] || fail "MTP model is not readable: $MTP_MODEL_PATH"
+    DRAFT_ARGS=(--speculative mtp --mtp-model "$MTP_MODEL_PATH"
+                --mtp-verify-acceptance-floor "${MTP_VERIFY_ACCEPTANCE_FLOOR:-0.15}")
+    ;;
+  dflash2)
+    [[ -n "${DFLASH_MODEL_PATH:-}" ]] || fail "DFLASH_MODEL_PATH is empty"
+    [[ -r "$DFLASH_MODEL_PATH" ]] || fail "DFlash2 model is not readable: $DFLASH_MODEL_PATH"
+    DRAFT_ARGS=(--speculative dflash2 --dflash-model "$DFLASH_MODEL_PATH")
+    ;;
+  off)
+    DRAFT_ARGS=(--speculative off)
+    ;;
+  *)
+    fail "unknown SPECULATIVE=$SPECULATIVE (use mtp, dflash2 or off)"
+    ;;
+esac
 
 N_PROMPT="${N_PROMPT:-4096}"
 N_GEN="${N_GEN:-128}"
@@ -91,6 +111,11 @@ CTX_SIZE_36="${CTX_SIZE_36:-32768}"
 SHADOW_PREFETCH_STREAK="${SHADOW_PREFETCH_STREAK:-3}"
 SHADOW_PREFETCH_STREAK_36="${SHADOW_PREFETCH_STREAK_36:-3}"
 SHADOW_PREFETCH_MAX_RANK="${SHADOW_PREFETCH_MAX_RANK:-1}"
+SHADOW_PREFETCH_ACCEPTED_ONLY="${SHADOW_PREFETCH_ACCEPTED_ONLY:-0}"
+STRICT_ARGS=()
+if [[ "$SHADOW_PREFETCH_ACCEPTED_ONLY" != 0 ]]; then
+  STRICT_ARGS=(--shadow-prefetch-accepted-only)
+fi
 CACHE_ROUTER_BONUS="${CACHE_ROUTER_BONUS:-0.75}"
 if awk -v b="$CACHE_ROUTER_BONUS" 'BEGIN { exit !(b + 0) }'; then
   BONUS_ENABLED=1
@@ -130,16 +155,16 @@ run_case() {
 
   if ! gufo bench \
       -m "$MODEL_PATH" \
-      --speculative mtp --mtp-model "$MTP_MODEL_PATH" \
+      "${DRAFT_ARGS[@]}" \
       --n-prompt "$N_PROMPT" --n-gen "$N_GEN" --n-depth "$depth" \
       --repetitions "$REPETITIONS" --temperature 0 --verbose \
       --memory-budget-gb "$budget" \
-      --mtp-verify-acceptance-floor "${MTP_VERIFY_ACCEPTANCE_FLOOR:-0.15}" \
       --cache-slot-profile "$CACHE_SLOT_PROFILE" \
       --cache-router-bonus "$CACHE_ROUTER_BONUS" \
       --cache-prior-bias "$CACHE_PRIOR_BIAS" \
       --shadow-prefetch-streak "$streak" \
       --shadow-prefetch-max-rank "$SHADOW_PREFETCH_MAX_RANK" \
+      "${STRICT_ARGS[@]}" \
       --ssd-stats >"$stdout" 2>"$stderr"; then
     cat "$stdout" >&2
     cat "$stderr" >&2

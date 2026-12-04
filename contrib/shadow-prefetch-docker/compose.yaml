@@ -2,13 +2,16 @@ name: gufo-shadow-prefetch
 
 x-gufo-env: &gufo-env
   MODEL_PATH: ${MODEL_PATH:?set MODEL_PATH in .env}
-  MTP_MODEL_PATH: ${MTP_MODEL_PATH:?set MTP_MODEL_PATH in .env}
+  SPECULATIVE: ${SPECULATIVE:-mtp}
+  MTP_MODEL_PATH: ${MTP_MODEL_PATH:-}
+  DFLASH_MODEL_PATH: ${DFLASH_MODEL_PATH:-}
   MEMORY_BUDGET_GB: ${MEMORY_BUDGET_GB:-44}
   CTX_SIZE: ${CTX_SIZE:-65536}
   CACHE_ROUTER_BONUS: ${CACHE_ROUTER_BONUS:-0.75}
   SHADOW_PREFETCH_STREAK: ${SHADOW_PREFETCH_STREAK:-3}
   SHADOW_PREFETCH_STREAK_36: ${SHADOW_PREFETCH_STREAK_36:-3}
   SHADOW_PREFETCH_MAX_RANK: ${SHADOW_PREFETCH_MAX_RANK:-1}
+  SHADOW_PREFETCH_ACCEPTED_ONLY: ${SHADOW_PREFETCH_ACCEPTED_ONLY:-0}
   CACHE_PRIOR_BIAS: ${CACHE_PRIOR_BIAS:-0.5}
   CACHE_SLOT_PROFILE: ${CACHE_SLOT_PROFILE:-skewed}
   CACHE_DISK_BYTES: ${CACHE_DISK_BYTES:-17179869184}
@@ -70,10 +73,6 @@ services:
       - llm
       - --model
       - ${MODEL_PATH}
-      - --speculative
-      - mtp
-      - --mtp-model
-      - ${MTP_MODEL_PATH}
       - --host
       - 0.0.0.0
       - --port
@@ -102,8 +101,6 @@ services:
       - "on"
       - --request-timeout-ms
       - ${REQUEST_TIMEOUT_MS:-600000}
-      - --mtp-verify-acceptance-floor
-      - ${MTP_VERIFY_ACCEPTANCE_FLOOR:-0.15}
       - --cache-ram-bytes
       - "off"
       - --cache-disk
@@ -132,3 +129,24 @@ services:
       - ${CACHE_DIR:-/mnt/cache}:/cache:rw
       - ${GUFO_DATA_DIR:-${HOME}/.local/share/gufo}:/data/gufo:rw
       - ${RESULTS_DIR:-./results}:/results:rw
+
+  # Optional Qwen4-35B-A3B comparison service. Its engine is a separate copy
+  # of Flash-Next's and does not stream experts, so this service uses core
+  # flags only: no --memory-budget-gb, cache-slot, router-bonus or shadow
+  # options. Qwen4 has an embedded MTP head; --mtp-model is only needed for
+  # its optional separate head.
+  serve-qwen4:
+    <<: *gufo-runtime
+    profiles: ["qwen4"]
+    entrypoint: ["/usr/local/bin/qwen4-entrypoint.sh"]
+    environment:
+      MODEL_PATH_QWEN4: ${MODEL_PATH_QWEN4:-}
+      QWEN4_CTX: ${QWEN4_CTX:-16384}
+      CACHE_DISK_BYTES: ${CACHE_DISK_BYTES:-17179869184}
+      XDG_DATA_HOME: /data/gufo
+    ports:
+      - "127.0.0.1:${GUFO_QWEN4_PORT:-8081}:8080"
+    volumes:
+      - ${MODELS_DIR:-/mnt/models}:/models:ro
+      - ${CACHE_DIR:-/mnt/cache}:/cache:rw
+      - ${GUFO_DATA_DIR:-${HOME}/.local/share/gufo}:/data/gufo:rw

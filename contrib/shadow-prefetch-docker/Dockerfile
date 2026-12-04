@@ -40,10 +40,13 @@ FROM ubuntu:24.04
 COPY --from=build /export/nix/store /nix/store
 COPY --from=build /export/gufo /opt/gufo
 COPY contrib/shadow-prefetch-docker/bench-compare.sh /usr/local/bin/bench-compare.sh
-RUN chmod 0755 /usr/local/bin/bench-compare.sh
+COPY contrib/shadow-prefetch-docker/gufo-entrypoint.sh /usr/local/bin/gufo-entrypoint.sh
+COPY contrib/shadow-prefetch-docker/qwen4-entrypoint.sh /usr/local/bin/qwen4-entrypoint.sh
+RUN chmod 0755 /usr/local/bin/bench-compare.sh /usr/local/bin/gufo-entrypoint.sh \
+      /usr/local/bin/qwen4-entrypoint.sh
 
 ENV PATH=/opt/gufo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ENV XDG_DATA_HOME=/data/gufo
 
-ENTRYPOINT ["/opt/gufo/bin/gufo"]
+ENTRYPOINT ["/usr/local/bin/gufo-entrypoint.sh"]
 CMD ["serve", "llm"]
