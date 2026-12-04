@@ -5,7 +5,7 @@
 #   ./bench-compare.sh
 #
 # Inside the compose `bench` service this runs four `gufo bench` passes:
-# 53.5 GiB off/on and 36 GiB off/on, compares the greedy hashes per budget,
+# 44 GiB off/on and 36 GiB off/on, compares the greedy hashes per budget,
 # and writes a Markdown/TSV summary under results/.
 set -euo pipefail
 export LC_ALL=C
@@ -84,12 +84,12 @@ N_GEN="${N_GEN:-128}"
 N_DEPTH_53="${N_DEPTH_53:-32768}"
 N_DEPTH_36="${N_DEPTH_36:-16384}"
 REPETITIONS="${REPETITIONS:-3}"
-BUDGET_HIGH="${BUDGET_HIGH:-53.5}"
+BUDGET_HIGH="${BUDGET_HIGH:-44}"
 BUDGET_LOW="${BUDGET_LOW:-36}"
 CTX_SIZE="${CTX_SIZE:-65536}"
 CTX_SIZE_36="${CTX_SIZE_36:-32768}"
 SHADOW_PREFETCH_STREAK="${SHADOW_PREFETCH_STREAK:-3}"
-SHADOW_PREFETCH_STREAK_36="${SHADOW_PREFETCH_STREAK_36:-5}"
+SHADOW_PREFETCH_STREAK_36="${SHADOW_PREFETCH_STREAK_36:-3}"
 SHADOW_PREFETCH_MAX_RANK="${SHADOW_PREFETCH_MAX_RANK:-1}"
 CACHE_ROUTER_BONUS="${CACHE_ROUTER_BONUS:-0.75}"
 if awk -v b="$CACHE_ROUTER_BONUS" 'BEGIN { exit !(b + 0) }'; then

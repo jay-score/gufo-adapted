@@ -9,7 +9,7 @@
 # XRT) and copies only the runtime closure into the final image. No host path
 # or host-built binary is used.
 
-ARG NIX_IMAGE=nixos/nix:latest
+ARG NIX_IMAGE=nixos/nix:2.36.0
 FROM ${NIX_IMAGE} AS build
 
 RUN mkdir -p /etc/nix && \
@@ -22,8 +22,13 @@ COPY . /src
 WORKDIR /src
 
 ARG GUFO_FLAKE_ATTR=release
+# A path flake has no Git metadata, so the flake reads this revision from the
+# environment (with --impure) instead of reporting "dirty".
+ARG GUFO_REVISION=unknown
+ENV GUFO_REVISION=${GUFO_REVISION}
+
 RUN nix --extra-experimental-features "nix-command flakes" build \
-      path:/src#${GUFO_FLAKE_ATTR} --accept-flake-config --no-link \
+      --impure path:/src#${GUFO_FLAKE_ATTR} --accept-flake-config --no-link \
       --print-out-paths > /tmp/gufo-out \
  && out="$(cat /tmp/gufo-out)" \
  && mkdir -p /export/nix/store \
@@ -38,6 +43,7 @@ COPY contrib/shadow-prefetch-docker/bench-compare.sh /usr/local/bin/bench-compar
 RUN chmod 0755 /usr/local/bin/bench-compare.sh
 
 ENV PATH=/opt/gufo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ENV XDG_DATA_HOME=/data/gufo
 
 ENTRYPOINT ["/opt/gufo/bin/gufo"]
 CMD ["serve", "llm"]

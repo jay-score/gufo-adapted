@@ -3,11 +3,11 @@ name: gufo-shadow-prefetch
 x-gufo-env: &gufo-env
   MODEL_PATH: ${MODEL_PATH:?set MODEL_PATH in .env}
   MTP_MODEL_PATH: ${MTP_MODEL_PATH:?set MTP_MODEL_PATH in .env}
-  MEMORY_BUDGET_GB: ${MEMORY_BUDGET_GB:-53.5}
+  MEMORY_BUDGET_GB: ${MEMORY_BUDGET_GB:-44}
   CTX_SIZE: ${CTX_SIZE:-65536}
   CACHE_ROUTER_BONUS: ${CACHE_ROUTER_BONUS:-0.75}
   SHADOW_PREFETCH_STREAK: ${SHADOW_PREFETCH_STREAK:-3}
-  SHADOW_PREFETCH_STREAK_36: ${SHADOW_PREFETCH_STREAK_36:-5}
+  SHADOW_PREFETCH_STREAK_36: ${SHADOW_PREFETCH_STREAK_36:-3}
   SHADOW_PREFETCH_MAX_RANK: ${SHADOW_PREFETCH_MAX_RANK:-1}
   CACHE_PRIOR_BIAS: ${CACHE_PRIOR_BIAS:-0.5}
   CACHE_SLOT_PROFILE: ${CACHE_SLOT_PROFILE:-skewed}
@@ -20,7 +20,7 @@ x-gufo-env: &gufo-env
   REPEAT_PENALTY: ${REPEAT_PENALTY:-1.05}
   REASONING_BUDGET: ${REASONING_BUDGET:-6144}
   REQUEST_TIMEOUT_MS: ${REQUEST_TIMEOUT_MS:-600000}
-  BUDGET_HIGH: ${BUDGET_HIGH:-53.5}
+  BUDGET_HIGH: ${BUDGET_HIGH:-44}
   BUDGET_LOW: ${BUDGET_LOW:-36}
   CTX_SIZE_36: ${CTX_SIZE_36:-32768}
   N_PROMPT: ${N_PROMPT:-4096}
@@ -29,6 +29,7 @@ x-gufo-env: &gufo-env
   N_DEPTH_36: ${N_DEPTH_36:-16384}
   REPETITIONS: ${REPETITIONS:-3}
   RESULTS_DIR: /results
+  XDG_DATA_HOME: /data/gufo
 
 x-gufo-runtime: &gufo-runtime
   image: ${GUFO_IMAGE:-gufo-shadow-prefetch:local}
@@ -56,12 +57,14 @@ services:
       dockerfile: contrib/shadow-prefetch-docker/Dockerfile
       args:
         GUFO_FLAKE_ATTR: release
+        GUFO_REVISION: ${GUFO_REVISION:-unknown}
     environment: *gufo-env
     ports:
       - "127.0.0.1:${GUFO_PORT:-8080}:8080"
     volumes:
       - ${MODELS_DIR:-/mnt/models}:/models:ro
       - ${CACHE_DIR:-/mnt/cache}:/cache:rw
+      - ${GUFO_DATA_DIR:-${HOME}/.local/share/gufo}:/data/gufo:rw
     command:
       - serve
       - llm
@@ -76,9 +79,9 @@ services:
       - --port
       - "8080"
       - --memory-budget-gb
-      - ${MEMORY_BUDGET_GB}
+      - ${MEMORY_BUDGET_GB:-44}
       - --context
-      - ${CTX_SIZE}
+      - ${CTX_SIZE:-65536}
       - -n
       - ${MAX_TOKENS:-12288}
       - -t
@@ -106,17 +109,17 @@ services:
       - --cache-disk
       - /cache
       - --cache-disk-bytes
-      - ${CACHE_DISK_BYTES}
+      - ${CACHE_DISK_BYTES:-17179869184}
       - --cache-slot-profile
-      - ${CACHE_SLOT_PROFILE}
+      - ${CACHE_SLOT_PROFILE:-skewed}
       - --cache-router-bonus
-      - ${CACHE_ROUTER_BONUS}
+      - ${CACHE_ROUTER_BONUS:-0.75}
       - --cache-prior-bias
-      - ${CACHE_PRIOR_BIAS}
+      - ${CACHE_PRIOR_BIAS:-0.5}
       - --shadow-prefetch-streak
-      - ${SHADOW_PREFETCH_STREAK}
+      - ${SHADOW_PREFETCH_STREAK:-3}
       - --shadow-prefetch-max-rank
-      - ${SHADOW_PREFETCH_MAX_RANK}
+      - ${SHADOW_PREFETCH_MAX_RANK:-1}
       - --ssd-stats
 
   bench:
@@ -127,4 +130,5 @@ services:
     volumes:
       - ${MODELS_DIR:-/mnt/models}:/models:ro
       - ${CACHE_DIR:-/mnt/cache}:/cache:rw
+      - ${GUFO_DATA_DIR:-${HOME}/.local/share/gufo}:/data/gufo:rw
       - ${RESULTS_DIR:-./results}:/results:rw
