@@ -3,8 +3,8 @@
 Qwen3.8 Flash-Next is a mixture-of-experts model that reads text and images and
 writes text. Gufo runs its Q4 GGUF, sped up with incoai's DFlash2 draft model.
 The model's own multi-token prediction (MTP) head also works, but DFlash2 is
-faster, most of all for sampling and several users; see
-[Performance](#performance).
+faster, most of all for sampling and several users; see [Performance](#performance)
+and the [out-of-core guide](../internal/models/qwen3.8-flash-next/README.md#out-of-core-experts).
 
 ## Files
 
@@ -40,33 +40,6 @@ MTP=~/.local/share/gufo/models/flash-next-q4/MTP/mtp-Qwen3.8-Flash-Next-shared-Q
 gufo serve llm --model flash-next-q4 --speculative mtp \
   --mtp-model "$MTP" --sessions 2 --context 32768
 ```
-
-## Out-of-core experts
-
-A 64 GiB Strix Halo can keep the backbone resident and stream the routed experts
-from the GGUF on NVMe. `--memory-budget-gb 53.5` caps the whole model: Gufo
-reserves the resident weights, MTP head, sessions, scratch and PLE shelf, and
-uses the rest as a device expert cache. Raising `--context` or lowering the
-budget shrinks the cache, and startup fails when the fixed reservation does not
-fit. Without `--memory-budget-gb`, experts stay resident and this path costs
-nothing.
-
-```sh
-gufo serve llm --model flash-next-q4 --speculative mtp --mtp-model "$MTP" \
-  --memory-budget-gb 53.5 --context 65536 \
-  --cache-slot-profile skewed --cache-router-bonus 0.75 --cache-prior-bias 0.5 \
-  --shadow-prefetch-streak 3 --shadow-prefetch-max-rank 1 --ssd-stats
-```
-
-`--cache-slot-profile`, `--cache-router-bonus` and `--cache-prior-bias` size
-and steer the cache. `--shadow-prefetch-streak N` prefetches experts that the
-residency bonus suppressed and that recur across N MTP verification rows; 0
-disables it. `--shadow-prefetch-max-rank N` limits it to the first N unbiased
-router ranks, 1 by default. Prefetch needs both a memory budget and MTP.
-
-`--ssd-stats` prints expert-cache hits, prefetch timeliness, hard stalls and
-PLE shelf hits when the command ends. Greedy decoding gives identical output
-with prefetch off or on.
 
 ## Decoding modes
 

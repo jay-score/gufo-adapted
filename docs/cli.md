@@ -71,8 +71,8 @@ These server options work with every modality:
 - `--memory-budget-gb`: cap the model's RAM use in GiB. A model that streams
   experts keeps them on disk and sizes its expert cache from what remains after
   the resident weights, sessions, scratch and PLE shelf. The
-  [Flash-Next page](models/qwen3.8-flash-next.md#out-of-core-experts) shows a
-  64 GiB profile.
+  [Flash-Next guide](internal/models/qwen3.8-flash-next/README.md#out-of-core-experts)
+  shows a 64 GiB profile.
 - `--sessions`, `-j` (server only): requests that compute at the same time,
   1 by default. Each session reserves memory for a full context. With Qwen3.8
   Flash-Next and Qwen3.8 27B on Linux, more sessions than fit at full context
@@ -143,8 +143,8 @@ Qwen3.8 Flash-Next can also stream routed experts from disk under
 `--shadow-prefetch-max-rank N` tune its optional MTP-aware prefetch, and
 `--ssd-stats` reports expert-cache hits, prefetch timeliness and stalls when
 the command ends. The
-[model page](models/qwen3.8-flash-next.md#out-of-core-experts) explains the
-budget and the 64 GiB profile.
+[Flash-Next guide](internal/models/qwen3.8-flash-next/README.md#out-of-core-experts)
+explains the budget and the 64 GiB profile.
 
 **Diagnostics**
 
