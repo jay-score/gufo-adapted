@@ -166,6 +166,15 @@ public:
   [[nodiscard]] std::size_t WeightBytes() const noexcept {
     return weight_bytes_;
   }
+  /// Device scratch allocated by Open: block workspaces, logits and the
+  /// draft-only Q2_K copy of the target head.
+  [[nodiscard]] std::size_t DeviceScratchBytes() const noexcept {
+    return scratch_bytes_;
+  }
+  /// Pinned host buffers Open allocates for block transfers.
+  [[nodiscard]] std::size_t HostPinnedBytes() const noexcept {
+    return host_pinned_bytes_;
+  }
   /// Device bytes of one session's State.
   [[nodiscard]] static std::size_t StateBytes() noexcept;
   [[nodiscard]] bool NewState(State* st, std::string* error) const;
@@ -201,6 +210,8 @@ private:
   explicit Dflash2(std::unique_ptr<Impl> impl);
   std::unique_ptr<Impl> impl_;
   std::size_t weight_bytes_ = 0;
+  std::size_t scratch_bytes_ = 0;
+  std::size_t host_pinned_bytes_ = 0;
   /// The K/V rows of encoded context rows `c16` (F16 [n][2560]) at
   /// positions [pos0, pos0 + n), and the rows themselves into the ring.
   void StoreContext(hipStream_t s, State& st, const _Float16* c16,

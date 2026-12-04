@@ -1131,13 +1131,15 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     return nullptr;
   if (e->dflash2()) {
     const std::size_t row = std::size_t{d2::kFeat} * sizeof(_Float16);
-    if (!Check(hipMalloc(reinterpret_cast<void**>(&e->dflash_small_),
-                         kWideRows * row),
+    const std::size_t small = kWideRows * row;
+    const std::size_t wide =
+        (kMaxPassCheckpoints + 1) * kDflashPrefillRows * row;
+    if (!Check(hipMalloc(reinterpret_cast<void**>(&e->dflash_small_), small),
                "DFlash2 features", error_msg) ||
-        !Check(hipMalloc(reinterpret_cast<void**>(&e->dflash_wide_),
-                         (kMaxPassCheckpoints + 1) * kDflashPrefillRows * row),
+        !Check(hipMalloc(reinterpret_cast<void**>(&e->dflash_wide_), wide),
                "DFlash2 features", error_msg))
       return nullptr;
+    e->scratch_allocated_bytes_ += small + wide;
   }
   if (!Check(hipStreamCreate(&e->stream_), "hipStreamCreate", error_msg)) {
     return nullptr;
@@ -3634,7 +3636,7 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
   }
   // Streamed experts cannot grow rollback scratch later: every session
   // reserves its worst-case rollback rows here, before serving.
-  if (options_.streamed_experts && s->mtp_enabled_ &&
+  if (options_.streamed_experts && mode == core::SessionMode::kSpeculative &&
       options_.max_speculative > 1 &&
       !EnsureRollback(*s, options_.max_speculative - 1, error_msg,
                       /*reserve_streamed=*/true)) {

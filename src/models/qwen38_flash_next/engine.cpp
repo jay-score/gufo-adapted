@@ -389,10 +389,19 @@ std::shared_ptr<Model> Model::Load(
         hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess;
     (void)total_bytes;
     const std::uint64_t host_available_bytes = gufo::mem::HostAvailableBytes();
+    // MTP weights are uploaded through DeviceModel's drafter rows; DFlash2
+    // owns its weights and block scratch outside that accounting, and its
+    // per-session State is already part of SessionBytes.
+    std::size_t drafter_bytes = m->device_->draft_bytes();
+    if (m->dflash_)
+      drafter_bytes +=
+          m->dflash_->WeightBytes() + m->dflash_->DeviceScratchBytes();
+    const std::size_t drafter_host_bytes =
+        m->dflash_ ? m->dflash_->HostPinnedBytes() : 0;
     storage::MemoryBudgetInputs inputs{
         .budget_gb = options.memory_budget_gb,
         .backbone_bytes = backbone_bytes,
-        .drafter_bytes = m->device_->draft_bytes(),
+        .drafter_bytes = drafter_bytes,
         .ple_shelf_bytes = m->ngram_ ? m->ngram_->CacheBytes() : 0,
         .kv_reserved_bytes = per_session * options.decode_concurrency,
         .scratch_bytes = scratch_bytes,
@@ -407,7 +416,8 @@ std::shared_ptr<Model> Model::Load(
         .has_host_available = host_available_bytes != 0,
         .host_reserve_bytes =
             static_cast<std::size_t>(gufo::ext::kHostSnapshotHeadroomBytes +
-                                     kSnapshotStagingReserveBytes),
+                                     kSnapshotStagingReserveBytes) +
+            drafter_host_bytes,
         .routed_expert_bytes = m->device_->routed_expert_bytes(),
     };
     storage::MemoryBudgetPlan plan;
@@ -434,6 +444,13 @@ std::shared_ptr<Model> Model::Load(
     }
     m->memory_budget_ = plan;
     std::clog << "memory_budget_plan\n" << plan.Format();
+    if (m->dflash_) {
+      std::clog << "dflash2_memory"
+                << " weights=" << m->dflash_->WeightBytes()
+                << " device_scratch=" << m->dflash_->DeviceScratchBytes()
+                << " host_pinned=" << m->dflash_->HostPinnedBytes()
+                << " state_per_session=" << Dflash2::StateBytes() << '\n';
+    }
     if (!m->executor_->EnableExpertCache(
             plan.expert_cache_bytes, m->ssd_stats_.get(),
             options.cache_prior_bias, *cache_policy, error_msg,
