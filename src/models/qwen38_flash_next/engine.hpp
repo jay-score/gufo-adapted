@@ -75,6 +75,9 @@ struct ModelOptions {
   std::uint32_t shadow_prefetch_streak{0};
   /// Highest unbiased raw-router rank eligible for shadow prefetch.
   std::uint32_t shadow_prefetch_max_rank{1};
+  /// Diagnostic: disable provisional intra-pass shadow prefetch and commit
+  /// only evidence from the verified prefix.
+  bool shadow_accepted_only{false};
   /// Truncate MTP verification to the longest draft prefix whose live
   /// per-draft acceptance confidence reaches this floor. Zero (default)
   /// keeps the full chain verified.

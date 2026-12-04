@@ -357,6 +357,10 @@ public:
     std::uint32_t shadow_prefetch_streak{0};
     /// Highest unbiased raw-router rank eligible for shadow prefetch.
     std::uint32_t shadow_prefetch_max_rank{1};
+    /// Diagnostic: suppress the provisional intra-pass shadow prefetch and
+    /// commit evidence only for the verified prefix. Daily use leaves this
+    /// off; it exists to measure the cost of exact accepted-only prefetch.
+    bool shadow_accepted_only{false};
     /// Optional JSON expert-route trace path (or GUFO_EXPERT_ROUTE_TRACE).
     std::string route_trace_path;
     /// Optional binary GURT expert-routing trace path.
@@ -466,6 +470,10 @@ public:
   [[nodiscard]] std::size_t ExpertCacheBytes() const noexcept;
   [[nodiscard]] std::uint32_t ExpertCacheSlots() const noexcept;
   [[nodiscard]] std::string ShadowPrefetchReport() const;
+  /// Commits the verify pass's shadow evidence only for rows [0, accepted).
+  /// Called once after a speculative forward, before the next pass, so the
+  /// persistent streak state and cooldowns never see a rejected tail row.
+  void ResolveShadowPass(std::uint32_t accepted_rows) const noexcept;
   /// GUFO_SHADOW_PROBE counters; empty when the probe is disabled.
   [[nodiscard]] std::string ShadowProbeReport() const;
   /// Scratch this executor allocated, including the frozen QFN workspace.
@@ -1064,6 +1072,17 @@ private:
     std::array<std::int32_t, kShadowCandidateCap> experts{};
     std::uint8_t count{0};
   };
+  /// One verify pass's per-layer evidence: `seen_rows[expert]` has bit r set
+  /// when the expert appeared at any unbiased raw route rank in pass row r;
+  /// `low_rank_rows[expert]` has bit r set when at least one of those
+  /// appearances was at a rank eligible by `shadow_prefetch_max_rank`.
+  /// `pass` tags the current forward so a failed or abandoned pass is
+  /// discarded without clearing every layer.
+  struct ShadowEvidence {
+    std::vector<std::uint64_t> seen_rows;
+    std::vector<std::uint64_t> low_rank_rows;
+    std::uint64_t pass{0};
+  };
   void RecordShadowCandidates(std::uint32_t layer, std::uint32_t rows,
                               std::uint32_t used) const noexcept;
   void AppendShadowPrediction(
@@ -1268,9 +1287,20 @@ private:
       verify_row_demand_read_ns_{};
   mutable std::vector<ShadowCandidates> shadow_candidates_;
   mutable std::vector<std::array<std::uint64_t, 512>> shadow_last_pass_;
+  mutable std::vector<ShadowEvidence> shadow_evidence_;
+  /// Set for a single-session verify pass; evidence commits after acceptance.
+  mutable bool shadow_verify_pass_{false};
   mutable std::uint64_t shadow_pass_{0};
   mutable std::uint64_t shadow_queued_{0};
   mutable std::uint64_t shadow_submitted_{0};
+  mutable std::uint64_t shadow_provisional_queued_{0};
+  mutable std::uint64_t shadow_accepted_queued_{0};
+  mutable std::uint64_t shadow_tail_only_{0};
+  mutable std::uint64_t shadow_resolve_calls_{0};
+  mutable std::uint64_t shadow_resolve_verify_{0};
+  mutable std::uint64_t shadow_resolve_layers_{0};
+  mutable std::uint64_t shadow_accepted_evidence_{0};
+  mutable std::uint64_t shadow_tail_evidence_{0};
   mutable std::uint64_t shadow_skipped_cooldown_{0};
   mutable std::uint64_t shadow_skipped_rank_{0};
   mutable std::vector<hipEvent_t> layer_release_events_;

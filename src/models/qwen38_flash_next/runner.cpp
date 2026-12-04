@@ -953,6 +953,10 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
       ext::FindOption<std::int64_t>(po, "--shadow-prefetch-streak");
   const auto* shadow_rank_opt =
       ext::FindOption<std::int64_t>(po, "--shadow-prefetch-max-rank");
+  const bool shadow_accepted_only =
+      ext::FindOption<bool>(po, "--shadow-prefetch-accepted-only")
+          ? *ext::FindOption<bool>(po, "--shadow-prefetch-accepted-only")
+          : false;
   if (shadow_streak_opt &&
       (*shadow_streak_opt < 0 || *shadow_streak_opt > 32)) {
     if (error)
@@ -1035,6 +1039,7 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
           .shadow_prefetch_max_rank =
               shadow_rank_opt ? static_cast<std::uint32_t>(*shadow_rank_opt)
                               : 1U,
+          .shadow_accepted_only = shadow_accepted_only,
           .mtp_verify_acceptance_floor = mtp_verify_acceptance_floor,
           .ple_shelf_bytes = ple_shelf_bytes,
           .mtp_model_path = use_mtp ? mtp_path : std::string{},

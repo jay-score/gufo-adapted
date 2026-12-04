@@ -1916,6 +1916,7 @@ bool Executor::EnableExpertCache(
   if (options_.shadow_prefetch_streak > 0) {
     shadow_candidates_.resize(layers.size());
     shadow_last_pass_.resize(layers.size());
+    shadow_evidence_.resize(layers.size());
   }
   gufo::storage::ExpertCacheManager::WarmupResult warmup;
   if (!expert_cache_->Prewarm(&warmup, error_msg))
@@ -2462,6 +2463,26 @@ void Executor::RecordShadowCandidates(std::uint32_t layer, std::uint32_t rows,
   const std::int32_t* raw_base = expert_ids_host_ + id_count;
   const std::int32_t* slot_map =
       expert_id_to_slot_host_ + static_cast<std::size_t>(layer) * num_experts;
+  const std::uint32_t max_rank =
+      std::min<std::uint32_t>(options_.shadow_prefetch_max_rank, 31);
+
+  // A single-session verify pass keeps per-row evidence: the accepted prefix
+  // is only known after the forward, so the persistent streak state must not
+  // be advanced here. The evidence is tagged with this pass and consumed by
+  // ResolveShadowPass(accepted_rows).
+  ShadowEvidence* evidence = nullptr;
+  if (shadow_verify_pass_ && layer < shadow_evidence_.size()) {
+    evidence = &shadow_evidence_[layer];
+    if (evidence->seen_rows.size() != num_experts) {
+      evidence->seen_rows.assign(num_experts, 0);
+      evidence->low_rank_rows.assign(num_experts, 0);
+    } else if (evidence->pass != pass) {
+      std::fill(evidence->seen_rows.begin(), evidence->seen_rows.end(), 0);
+      std::fill(evidence->low_rank_rows.begin(), evidence->low_rank_rows.end(),
+                0);
+    }
+    evidence->pass = pass;
+  }
 
   std::array<std::uint8_t, 512> row_hits{};
   std::array<std::uint8_t, 512> rank_best;
@@ -2488,14 +2509,20 @@ void Executor::RecordShadowCandidates(std::uint32_t layer, std::uint32_t rows,
         ++row_hits[expert];
       if (s < rank_best[expert])
         rank_best[expert] = static_cast<std::uint8_t>(s);
+      if (evidence != nullptr && r < 64) {
+        evidence->seen_rows[expert] |= std::uint64_t{1} << r;
+        if (s <= max_rank)
+          evidence->low_rank_rows[expert] |= std::uint64_t{1} << r;
+      }
     }
   }
 
   const std::uint32_t streak = options_.shadow_prefetch_streak;
-  const std::uint32_t max_rank = options_.shadow_prefetch_max_rank;
   auto& out = shadow_candidates_[layer];
   out.count = 0;
-  // Queue at most kShadowCandidateCap experts, best unbiased rank first.
+  // Queue at most kShadowCandidateCap experts, best unbiased rank first. On a
+  // verify pass this is a provisional intra-pass prefetch; only
+  // ResolveShadowPass() commits it against the accepted prefix.
   for (std::uint32_t rank = 0;
        rank <= max_rank && out.count < kShadowCandidateCap; ++rank) {
     std::int32_t chosen = -1;
@@ -2516,14 +2543,74 @@ void Executor::RecordShadowCandidates(std::uint32_t layer, std::uint32_t rows,
       continue;
     }
     out.experts[out.count++] = chosen;
-    last = pass;
     ++shadow_queued_;
+    if (evidence != nullptr) {
+      ++shadow_provisional_queued_;
+    } else {
+      last = pass;
+    }
   }
+  if (evidence != nullptr && options_.shadow_accepted_only)
+    out.count = 0;
   for (std::uint32_t e = 0; e < num_experts; ++e) {
     const auto expert = static_cast<std::size_t>(e);
     if (row_hits[expert] >= streak && rank_best[expert] > max_rank &&
         slot_map[expert] < 0)
       ++shadow_skipped_rank_;
+  }
+}
+
+void Executor::ResolveShadowPass(std::uint32_t accepted_rows) const noexcept {
+  ++shadow_resolve_calls_;
+  if (options_.shadow_prefetch_streak == 0 || !shadow_verify_pass_ ||
+      shadow_evidence_.empty() || accepted_rows == 0 ||
+      expert_id_to_slot_host_ == nullptr)
+    return;
+  ++shadow_resolve_verify_;
+  const std::uint32_t num_experts = config().num_experts;
+  if (num_experts == 0 || num_experts > 512)
+    return;
+  const std::uint64_t accepted = accepted_rows >= 64
+                                     ? ~std::uint64_t{0}
+                                     : (std::uint64_t{1} << accepted_rows) - 1;
+  const std::uint32_t streak = options_.shadow_prefetch_streak;
+  const std::uint64_t pass = shadow_pass_;
+  for (std::size_t layer = 0;
+       layer < shadow_evidence_.size() && layer < shadow_last_pass_.size();
+       ++layer) {
+    ShadowEvidence& evidence = shadow_evidence_[layer];
+    if (evidence.pass != pass || evidence.seen_rows.empty())
+      continue;
+    ++shadow_resolve_layers_;
+    const std::int32_t* slot_map =
+        expert_id_to_slot_host_ + layer * num_experts;
+    for (std::uint32_t e = 0; e < num_experts; ++e) {
+      const auto expert = static_cast<std::size_t>(e);
+      const std::uint64_t seen = evidence.seen_rows[expert];
+      const std::uint64_t low_rank = evidence.low_rank_rows[expert];
+      const auto accepted_hits =
+          static_cast<std::uint32_t>(std::popcount(seen & accepted));
+      const bool low_rank_accepted = (low_rank & accepted) != 0;
+      if (accepted_hits >= streak && low_rank_accepted)
+        ++shadow_accepted_evidence_;
+      if (slot_map[expert] < 0 && accepted_hits >= streak &&
+          low_rank_accepted) {
+        auto& last = shadow_last_pass_[layer][expert];
+        if (last != 0 && pass - last < 2) {
+          ++shadow_skipped_cooldown_;
+          continue;
+        }
+        last = pass;
+        ++shadow_accepted_queued_;
+      }
+      if (static_cast<std::uint32_t>(std::popcount(seen)) >= streak &&
+          low_rank != 0 && accepted_hits < streak) {
+        ++shadow_tail_evidence_;
+        if (slot_map[expert] < 0)
+          ++shadow_tail_only_;
+      }
+    }
+    evidence.pass = 0;
   }
 }
 
@@ -2716,8 +2803,19 @@ std::string Executor::ShadowPrefetchReport() const {
       << '\n'
       << "  max_rank:                " << options_.shadow_prefetch_max_rank
       << '\n'
+      << "  accepted_only:           "
+      << (options_.shadow_accepted_only ? "yes" : "no") << '\n'
       << "  shadow_queued:           " << shadow_queued_ << '\n'
       << "  shadow_submitted:        " << shadow_submitted_ << '\n'
+      << "  shadow_provisional:      " << shadow_provisional_queued_ << '\n'
+      << "  shadow_accepted:         " << shadow_accepted_queued_ << '\n'
+      << "  shadow_tail_only:        " << shadow_tail_only_ << '\n'
+      << "  shadow_resolve_calls:    " << shadow_resolve_calls_ << '\n'
+      << "  shadow_resolve_verify:   " << shadow_resolve_verify_ << '\n'
+      << "  shadow_resolve_layers:   " << shadow_resolve_layers_ << '\n'
+      << "  shadow_accepted_evidence:" << shadow_accepted_evidence_ << '\n'
+      << "  shadow_tail_evidence:    " << shadow_tail_evidence_ << '\n'
+
       << "  shadow_skipped_cooldown: " << shadow_skipped_cooldown_ << '\n'
       << "  shadow_skipped_rank:     " << shadow_skipped_rank_ << '\n';
   return out.str();
@@ -6330,6 +6428,7 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
     prefetch_next_ = next;
   }
   const bool speculative = mode == ForwardMode::kVerify;
+  shadow_verify_pass_ = speculative;
   PrefillPhase phase(mode == ForwardMode::kPrefill);
   selected_logits_ = nullptr;
   wide_rows_ = 0;

@@ -241,3 +241,10 @@ router ranks, 1 by default. Prefetch needs both a memory budget and speculation.
 `--ssd-stats` prints expert-cache hits, prefetch timeliness, hard stalls and
 PLE shelf hits when the command ends. Greedy decoding gives identical output
 with prefetch off or on.
+
+The streak evidence is committed only for the verified prefix: a rejected
+speculative tail row never advances the persistent streak or cooldown state.
+Intra-pass prefetch remains provisional by default because acceptance is known
+only after the target forward. `--shadow-prefetch-accepted-only` is a
+diagnostic that disables the provisional prefetch and commits accepted evidence
+only, so its decode cost can be measured against the default.

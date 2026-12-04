@@ -303,6 +303,20 @@
       "help": "Highest unbiased raw-router rank eligible for shadow prefetch (default: 1)"
     },
     {
+      "name": "--shadow-prefetch-accepted-only",
+      "type": "boolean",
+      "commands": [
+        "serve",
+        "bench",
+        "prompt",
+        "chat"
+      ],
+      "providers": [
+        "flash-next-q4"
+      ],
+      "help": "Diagnostic: prefetch shadow experts only from the verified prefix (default: off)"
+    },
+    {
       "name": "--mtp-verify-acceptance-floor",
       "type": "number",
       "commands": [

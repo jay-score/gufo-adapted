@@ -229,6 +229,10 @@ std::shared_ptr<models::qwen38_flash_next::Model> LoadFlashNextModel(
       ext::FindOption<std::int64_t>(po, "--shadow-prefetch-streak");
   const auto* shadow_rank_opt =
       ext::FindOption<std::int64_t>(po, "--shadow-prefetch-max-rank");
+  const bool shadow_accepted_only =
+      ext::FindOption<bool>(po, "--shadow-prefetch-accepted-only")
+          ? *ext::FindOption<bool>(po, "--shadow-prefetch-accepted-only")
+          : false;
   if (shadow_streak_opt &&
       (*shadow_streak_opt < 0 || *shadow_streak_opt > 32)) {
     std::cerr << "--shadow-prefetch-streak must be between 0 and 32\n";
@@ -303,6 +307,7 @@ std::shared_ptr<models::qwen38_flash_next::Model> LoadFlashNextModel(
                              : 0U,
        .shadow_prefetch_max_rank =
            shadow_rank_opt ? static_cast<std::uint32_t>(*shadow_rank_opt) : 1U,
+       .shadow_accepted_only = shadow_accepted_only,
        .mtp_verify_acceptance_floor = mtp_verify_acceptance_floor,
        .ple_shelf_bytes = ple_shelf_bytes,
        .mtp_model_path =
@@ -502,6 +507,10 @@ int RunQwen38FlashNextBenchmarkImpl(
       ext::FindOption<std::int64_t>(po, "--shadow-prefetch-streak");
   const auto* shadow_rank_opt =
       ext::FindOption<std::int64_t>(po, "--shadow-prefetch-max-rank");
+  const bool shadow_accepted_only =
+      ext::FindOption<bool>(po, "--shadow-prefetch-accepted-only")
+          ? *ext::FindOption<bool>(po, "--shadow-prefetch-accepted-only")
+          : false;
   if (shadow_streak_opt &&
       (*shadow_streak_opt < 0 || *shadow_streak_opt > 32)) {
     std::cerr << "--shadow-prefetch-streak must be between 0 and 32\n";
@@ -558,6 +567,7 @@ int RunQwen38FlashNextBenchmarkImpl(
           .shadow_prefetch_max_rank =
               shadow_rank_opt ? static_cast<std::uint32_t>(*shadow_rank_opt)
                               : 1U,
+          .shadow_accepted_only = shadow_accepted_only,
           .mtp_verify_acceptance_floor = mtp_verify_acceptance_floor,
           .ple_shelf_bytes = ple_shelf_bytes,
           .mtp_model_path = mtp ? options.mtp_model_path : "",

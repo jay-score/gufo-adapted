@@ -993,6 +993,9 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                                 std::string* error) const {
   selected_logits_ = nullptr;
   wide_rows_ = 0;
+  // Wide copy verification is one session; batched passes keep the historic
+  // immediate shadow commit because their accepted prefixes differ per row.
+  shadow_verify_pass_ = wide;
   DropReadyQ8();
   const Config& c = config();
   if (items.empty() || items.size() > kBatchSessions ||
