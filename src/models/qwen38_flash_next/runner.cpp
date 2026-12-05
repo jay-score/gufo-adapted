@@ -968,11 +968,17 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
       *error = "--shadow-prefetch-max-rank must be between 0 and 31";
     return nullptr;
   }
-  const float mtp_verify_acceptance_floor =
+  float mtp_verify_acceptance_floor =
       ext::FindOption<double>(po, "--mtp-verify-acceptance-floor")
           ? static_cast<float>(
                 *ext::FindOption<double>(po, "--mtp-verify-acceptance-floor"))
           : 0.0F;
+
+  if (use_dflash && mtp_verify_acceptance_floor != 0.0F) {
+    std::cerr << "--mtp-verify-acceptance-floor applies to --speculative mtp; "
+                 "ignoring it for dflash2\n";
+    mtp_verify_acceptance_floor = 0.0F;
+  }
   const auto* ple_shelf_opt = ext::FindOption<bool>(po, "--ple-shelf");
   const auto* ple_shelf_mib_opt =
       ext::FindOption<std::int64_t>(po, "--ple-shelf-mib");

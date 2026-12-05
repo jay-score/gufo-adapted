@@ -242,11 +242,18 @@ std::shared_ptr<models::qwen38_flash_next::Model> LoadFlashNextModel(
     std::cerr << "--shadow-prefetch-max-rank must be between 0 and 31\n";
     return nullptr;
   }
-  const float mtp_verify_acceptance_floor =
+  float mtp_verify_acceptance_floor =
       ext::FindOption<double>(po, "--mtp-verify-acceptance-floor")
           ? static_cast<float>(
                 *ext::FindOption<double>(po, "--mtp-verify-acceptance-floor"))
           : 0.0F;
+
+  if (opt.speculative_backend == "dflash2" &&
+      mtp_verify_acceptance_floor != 0.0F) {
+    std::cerr << "--mtp-verify-acceptance-floor applies to --speculative mtp; "
+                 "ignoring it for dflash2\n";
+    mtp_verify_acceptance_floor = 0.0F;
+  }
   const auto* ple_shelf_opt = ext::FindOption<bool>(po, "--ple-shelf");
   const auto* ple_shelf_mib_opt =
       ext::FindOption<std::int64_t>(po, "--ple-shelf-mib");
@@ -520,11 +527,18 @@ int RunQwen38FlashNextBenchmarkImpl(
     std::cerr << "--shadow-prefetch-max-rank must be between 0 and 31\n";
     return 1;
   }
-  const float mtp_verify_acceptance_floor =
+  float mtp_verify_acceptance_floor =
       ext::FindOption<double>(po, "--mtp-verify-acceptance-floor")
           ? static_cast<float>(
                 *ext::FindOption<double>(po, "--mtp-verify-acceptance-floor"))
           : 0.0F;
+
+  if (options.speculative_backend == "dflash2" &&
+      mtp_verify_acceptance_floor != 0.0F) {
+    std::cerr << "--mtp-verify-acceptance-floor applies to --speculative mtp; "
+                 "ignoring it for dflash2\n";
+    mtp_verify_acceptance_floor = 0.0F;
+  }
   const auto* ple_shelf_opt = ext::FindOption<bool>(po, "--ple-shelf");
   const auto* ple_shelf_mib_opt =
       ext::FindOption<std::int64_t>(po, "--ple-shelf-mib");

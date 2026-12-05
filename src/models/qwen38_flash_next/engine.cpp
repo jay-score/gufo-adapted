@@ -1919,7 +1919,7 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   // confidence meets the floor. A fully resident model has no SSD reads to
   // save, batched drafting keeps its legacy widths.
   const bool verify_floor_active =
-      model_->options_.mtp_verify_acceptance_floor > 0.0F &&
+      MtpEnabled() && model_->options_.mtp_verify_acceptance_floor > 0.0F &&
       exec.MoeStreamingActive() && !batch_drafts;
   // Greedy drafts carry no proposal distribution: while the floor is armed
   // they also export top-candidate logits, the live per-draft confidence.
@@ -2131,6 +2131,10 @@ bool Session::FinishDecode(const DecodeRequest& request,
   std::array<std::span<const sampling::LogitCandidate>,
              rocm::Executor::kWideRows - 1>
       candidates{};
+  // A floor-gated greedy cycle has only the anchor row to consume. Fetch it
+  // so the final logits copy gives the next PrepareDecode a current anchor.
+  if (gpu_greedy && verify_rows == 1 && !download_remaining(0))
+    return false;
   if (gpu_verification && !gpu_greedy) {
     // Accepting the anchor may activate a tool grammar, reasoning budget,
     // or exceed the bounded penalty workspace. Keep the complete-row path.
@@ -2149,7 +2153,9 @@ bool Session::FinishDecode(const DecodeRequest& request,
       return false;
     }
   }
-  if (sampled) {
+  // A floor-gated anchor-only cycle has no proposals to verify. Keep the
+  // anchor row and let the next PrepareDecode sample from it normally.
+  if (sampled && verify_rows > 1) {
     // Target rows are evaluated with the draft prefix accepted on a copy.
     auto walk = sampler;
     const auto target =
