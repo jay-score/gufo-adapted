@@ -4,7 +4,8 @@
 add_library(gufo_qwen_qwen4exp_engine_host STATIC EXCLUDE_FROM_ALL
   bench_yarn.cpp
   continuation_identity.cpp
-  continuation_layout.cpp)
+  continuation_layout.cpp
+  model_options.cpp)
 target_include_directories(gufo_qwen_qwen4exp_engine_host PUBLIC
   ${PROJECT_SOURCE_DIR})
 target_link_libraries(gufo_qwen_qwen4exp_engine_host PUBLIC
@@ -73,6 +74,7 @@ target_link_libraries(gufo_qwen_qwen4exp_engine PUBLIC
   gufo_qwen_draft_vocab
   gufo_qwen_hip_common
   gufo_cache_hip
+  gufo_expert_cache
   gufo_compare
   hip::host
   roc::hipblas

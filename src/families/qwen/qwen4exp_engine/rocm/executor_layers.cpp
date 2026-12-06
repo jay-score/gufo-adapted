@@ -265,8 +265,8 @@ bool Executor::WaitCounts(std::uint32_t n_tokens,
          Check(hipEventSynchronize(counts_ready_), "expert counts", error_msg);
 }
 
-bool Executor::RouteHints(std::uint32_t n_tokens,
-                          std::string* error_msg) const {
+bool Executor::RouteHints(std::uint32_t n_tokens, std::string* error_msg,
+                          bool partial_routes) const {
   // Every column tile past an expert's bucket still costs a dispatch and a
   // full shared-memory reservation, so the grid is cut to the real largest
   // bucket. Counts are downloaded before the shared expert; wait only for
@@ -299,10 +299,11 @@ bool Executor::RouteHints(std::uint32_t n_tokens,
   // a token's router logits are not finite: then it picks none, and the
   // expert GEMMs would run without that token (or, for a whole pass, with
   // no tiles at all). Name the cause rather than a GEMM failure. A last-row
-  // catch-up reads the counts of the whole batch it follows.
+  // catch-up reads the counts of the whole batch it follows. Desk/Room passes
+  // own only a subset of the pairs, so their counts are short by design.
   const std::uint64_t slots =
       static_cast<std::uint64_t>(n_tokens) * c.num_experts_used;
-  if (counts_tokens_ == n_tokens && routed != slots) {
+  if (!partial_routes && counts_tokens_ == n_tokens && routed != slots) {
     AssignError(error_msg, "router selected no expert for " +
                                std::to_string(slots - routed) + " of " +
                                std::to_string(slots) +
@@ -377,6 +378,18 @@ bool Executor::Experts(const DeviceTensor& w, const float* x,
       case GgmlType::kQ8_0:
         rc = qwen4exp_mmq_q8_0_moe_raw(w.data, x, ids, out, M, K, T, E, U,
                                        stream_);
+        break;
+      case GgmlType::kIQ3_S:
+        rc = qwen4exp_mmq_iq3_s_moe_raw(w.data, x, ids, out, M, K, T, E, U,
+                                        stream_);
+        break;
+      case GgmlType::kIQ4_XS:
+        rc = qwen4exp_mmq_iq4_xs_moe_raw(w.data, x, ids, out, M, K, T, E, U,
+                                         stream_);
+        break;
+      case GgmlType::kIQ4_NL:
+        rc = qwen4exp_mmq_iq4_nl_moe_raw(w.data, x, ids, out, M, K, T, E, U,
+                                         stream_);
         break;
       default:
         break;
@@ -488,10 +501,9 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
   defer_residual_ = false;
   const bool deferred = res_deferred_;
   res_deferred_ = false;
-  if (moe_pending_) {
+  if (std::exchange(moe_pending_, false)) {
     // The MoE epilogue was deferred to this combine (see Moe), and with it
     // the previous combine's residual update when that was deferred too.
-    moe_pending_ = false;
     const auto* down = reinterpret_cast<const __half*>(s_.down_e);
     const float* fused_w = deferred ? fused_inject : nullptr;
     if (wide_mixer_ && MatrixRows(n_tokens) &&
@@ -892,7 +904,7 @@ void Executor::PrefetchPle(const Session& session,
   const NgramGatherOwner owner{rows.size(), &session.ngram_counters_};
   prefetch_.pending =
       ngram_->StartRead(rows, std::span<float>(prefetch_.rows.data(), count),
-                        std::span(&owner, 1));
+                        std::span(&owner, 1), true);
 }
 
 void Executor::FinishPrefetch() const {
@@ -1418,14 +1430,32 @@ bool Executor::DefaultAttention(
 
 bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
                    std::uint32_t n_tokens, std::string* error_msg,
-                   bool last_only) const {
+                   bool last_only, const float* lookahead_residual) const {
   const Config& c = config();
   const std::uint32_t used = c.num_experts_used;
   // Router logits and the shared-expert gate come out of one GEMM.
   // A decode pass projects and selects in one launch (see RouterFusedKernel).
+  const std::int32_t* residency = nullptr;
+  // The residency map covers the trunk's streamed layers. The MTP drafter is
+  // resident and its layer index is one past that map; a bonus there both
+  // misreads the table and is unnecessary.
+  if (options_.cache_router_bonus != 0.0F && l.experts_streamed &&
+      expert_id_to_slot_device_ != nullptr &&
+      static_cast<std::size_t>(l.layer_index) < model_->layers().size() &&
+      l.layer_index >= options_.cache_router_bonus_skip_layers)
+    residency = expert_id_to_slot_device_ +
+                static_cast<std::size_t>(l.layer_index) * c.num_experts;
+  std::int32_t* raw_ids_device =
+      (shadow_raw_ids_enabled_ && !prefill_phase && residency != nullptr &&
+       static_cast<std::size_t>(n_tokens) * used <= expert_ids_capacity_)
+          ? (s_.ids + static_cast<std::size_t>(n_tokens) * used)
+          : nullptr;
+  // A streamed layer selects through the residency bonus and may export raw
+  // ids for the route trace; the fused launch implements neither.
   const bool fused =
-      l.router.format_state == nullptr && !MatrixRows(n_tokens) &&
-      l.router.rows == c.num_experts + 1 &&
+      !l.experts_streamed && residency == nullptr &&
+      raw_ids_device == nullptr && l.router.format_state == nullptr &&
+      !MatrixRows(n_tokens) && l.router.rows == c.num_experts + 1 &&
       (l.router.type == GgmlType::kF32 || l.router.type == GgmlType::kF16 ||
        l.router.type == GgmlType::kBF16) &&
       RouterFused(l.router.data, SmallType(l.router.type), x, s_.router, s_.ids,
@@ -1436,8 +1466,24 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
       return false;
     }
     RouterTopK(s_.router, c.num_experts + 1, s_.ids, s_.weights, n_tokens,
-               c.num_experts, used, stream_);
+               c.num_experts, used, stream_, residency,
+               options_.cache_router_bonus, options_.cache_router_bonus_core,
+               raw_ids_device);
   }
+  std::vector<LookaheadPrediction> lookahead;
+  if (expert_cache_ != nullptr && l.experts_streamed &&
+      !PredictLookahead(
+          l, lookahead_residual != nullptr ? lookahead_residual : s_.res,
+          n_tokens, &lookahead, error_msg))
+    return false;
+  const auto cancel_future_prefetch = [&] {
+    if (expert_cache_ == nullptr)
+      return;
+    for (std::uint32_t distance = 1; distance <= 2; ++distance) {
+      if (distance < c.num_layers - l.layer_index)
+        expert_cache_->FinishPrefetch(l.layer_index + distance);
+    }
+  };
   if (ExpertMatrixRows(n_tokens)) {
     ExpertCounts(s_.ids, s_.expert_counts, n_tokens, c.num_experts, used,
                  stream_);
@@ -1448,6 +1494,7 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
                "expert counts download", error_msg) ||
         !Check(hipEventRecord(counts_ready_, stream_), "expert counts event",
                error_msg)) {
+      cancel_future_prefetch();
       return false;
     }
   }
@@ -1471,14 +1518,22 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
       overlap,
       {s_.gate_e, s_.up_e, s_.down_e, s_.shexp_up, s_.shexp_gate, s_.shexp_out,
        s_.expert_counts, s_.routed_bounds, s_.routed_cursors, s_.rows_token,
-       s_.rows_slot, s_.routed_tiles}};
+       s_.rows_slot, s_.routed_tiles},
+      lookahead};
   // An override that forked the shared expert and failed still leaves the
   // main stream joined (the default joins before it returns).
   struct JoinGuard {
     const Executor* executor;
     ~JoinGuard() { (void)executor->JoinSide(nullptr); }
   } join_guard{this};
-  return stages_->MoeFfn(StageCtx(&l, n_tokens, error_msg), routing, x, out);
+  const bool ok =
+      stages_->MoeFfn(StageCtx(&l, n_tokens, error_msg), routing, x, out);
+  if (expert_cache_ != nullptr) {
+    expert_cache_->FinishPrefetch(l.layer_index);
+    if (!ok)
+      cancel_future_prefetch();
+  }
+  return ok;
 }
 
 bool Executor::SharedExpertRows(const DeviceLayer& l, const float* x,
@@ -1586,6 +1641,13 @@ bool Executor::DefaultMoeFfn(const DeviceLayer& l,
   if (!shared_ok) {
     return false;
   }
+  if (l.experts_streamed) {
+    const bool ok =
+        StreamedMoeRows(l, x, out, n_tokens, error_msg, 0, routing.lookahead);
+    if (expert_cache_ != nullptr)
+      expert_cache_->FinishPrefetch(l.layer_index);
+    return ok;
+  }
   if (last_only && l.ffn_gate_exps.type == GgmlType::kQ8_0 &&
       l.ffn_up_exps.type == GgmlType::kQ8_0 &&
       l.ffn_down_exps.type == GgmlType::kQ8_0) {
@@ -1606,7 +1668,9 @@ bool Executor::DefaultMoeFfn(const DeviceLayer& l,
       throw;
     }
   }
-  return MoeExperts(l, x, out, n_tokens, error_msg) && JoinSide(error_msg);
+  return MoeExperts(l, x, out, n_tokens, error_msg, false, false,
+                    routing.lookahead) &&
+         JoinSide(error_msg);
 }
 
 namespace executor_detail {
@@ -1674,24 +1738,39 @@ bool Executor::JoinSide(std::string* error_msg) const {
 }
 
 bool Executor::WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const {
-  const Config& c = config();
-  return ExpertMatrixRows(n_tokens) &&
-         (l.ffn_gate_exps.type == GgmlType::kQ4_K ||
-          l.ffn_gate_exps.type == GgmlType::kQ5_K) &&
-         l.ffn_up_exps.type == l.ffn_gate_exps.type &&
-         (l.ffn_down_exps.type == GgmlType::kQ5_1 ||
-          l.ffn_down_exps.type == GgmlType::kQ5_K ||
-          l.ffn_down_exps.type == GgmlType::kQ8_0) &&
-         c.hidden_size % 256 == 0 && c.expert_ff % 64 == 0;
+  return UsesRoutedF16Experts(l, config(), n_tokens);
 }
 
 bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
-                          std::uint32_t n_tokens,
-                          std::string* error_msg) const {
+                          std::uint32_t n_tokens, std::string* error_msg,
+                          bool defer_epilogue, bool recompute_route_counts,
+                          std::span<const LookaheadPrediction> lookahead,
+                          bool partial_routes) const {
+  if (l.experts_streamed) {
+    if (defer_epilogue || recompute_route_counts) {
+      AssignError(error_msg,
+                  "streamed experts do not support deferred epilogues or "
+                  "route-count recomputation");
+      return false;
+    }
+    return StreamedMoeRows(l, x, out, n_tokens, error_msg, 0, lookahead);
+  }
   const Config& c = config();
   const std::uint32_t used = c.num_experts_used;
   const std::uint32_t slots = n_tokens * used;
-  if (!RouteHints(n_tokens, error_msg)) {
+  if (recompute_route_counts) {
+    ExpertCounts(s_.ids, s_.expert_counts, n_tokens, c.num_experts, used,
+                 stream_);
+    if (!Check(hipMemcpyAsync(counts_host_, s_.expert_counts,
+                              c.num_experts * sizeof(std::uint32_t),
+                              hipMemcpyDeviceToHost, stream_),
+               "remapped expert counts", error_msg) ||
+        !Check(hipEventRecord(counts_ready_, stream_),
+               "remapped expert counts event", error_msg)) {
+      return false;
+    }
+  }
+  if (!RouteHints(n_tokens, error_msg, partial_routes)) {
     const auto index = LayerHandle(l).index();
     if (error_msg)
       *error_msg += index == ext::qwen::qwen4exp::Layer::kMtp
@@ -1780,18 +1859,19 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
   // The epilogue reads the shared expert's output.
   if (!JoinSide(error_msg))
     return false;
-  MoeEpilogueRows(out, n_tokens, wmma_experts);
+  if (!defer_epilogue)
+    MoeEpilogueRows(out, n_tokens, wmma_experts);
   return true;
 }
 
 void Executor::MoeEpilogueRows(float* out, std::uint32_t n_tokens,
-                               bool half_down) const {
+                               bool half_down, bool allow_defer) const {
   const Config& c = config();
   const std::uint32_t used = c.num_experts_used;
   if (half_down) {
     // The combine that follows folds this epilogue into its own pass when
     // it takes the F16 route (Combine); otherwise it runs here.
-    moe_pending_ = out == s_.block_out;
+    moe_pending_ = allow_defer && out == s_.block_out;
     if (!moe_pending_) {
       MoeEpilogueVec4F16(reinterpret_cast<const __half*>(s_.down_e), s_.weights,
                          s_.shexp_out, s_.router + c.num_experts,
@@ -1802,7 +1882,7 @@ void Executor::MoeEpilogueRows(float* out, std::uint32_t n_tokens,
     MoeEpilogueVec4(s_.down_e, s_.weights, s_.shexp_out,
                     s_.router + c.num_experts, c.num_experts + 1, out, n_tokens,
                     used, c.hidden_size, stream_);
-  } else if (moe_defer_ok_ && out == s_.block_out &&
+  } else if (allow_defer && moe_defer_ok_ && out == s_.block_out &&
              used <= kFusedMoeEpilogueSlots) {
     // The combine that follows computes it inside the next fused mixer
     // (Combine), or launches it there.

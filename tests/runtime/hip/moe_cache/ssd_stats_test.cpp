@@ -32,7 +32,6 @@ void Run() {
   stats.RecordStorageRead(gib / 2, std::chrono::milliseconds(500), true, true);
   stats.RecordPleStorageBytes(8192, true);
   stats.RecordPleStorageElapsed(std::chrono::milliseconds(200), true);
-  stats.RecordSessionWrite(1234);
   stats.RecordLayerDemand(0, 2, 1);
   stats.RecordLayerDemand(5, 7, 3);
   stats.RecordLayerDemand(1, 9, 0, true);
@@ -73,7 +72,6 @@ void Run() {
               snapshot.decode.ple_bytes_read == 4096 &&
               snapshot.decode.ple_read_nanoseconds == 100'000'000,
           "decode phase counters are independent of prefill");
-  Require(snapshot.session_bytes_written == 1234, "session write counter");
   Require(snapshot.decode_layer_count == 6 &&
               snapshot.decode_layer_cold_misses[0] == 1 &&
               snapshot.decode_layer_resident_hits[0] == 2 &&

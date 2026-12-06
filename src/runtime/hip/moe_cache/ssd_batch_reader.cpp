@@ -250,6 +250,7 @@ struct SsdBatchReader::Impl {
       throw std::invalid_argument("SSD reader scratch size is invalid");
     }
     max_inflight_reads = options.max_inflight_reads;
+    fail_after_published_jobs = options.fail_after_published_jobs;
     scratch_pool = std::move(options.scratch_pool);
     scratch_capacity = scratch_pool != nullptr
                            ? scratch_pool->buffer_bytes()
@@ -490,12 +491,12 @@ struct SsdBatchReader::Impl {
       try {
         result.success = ReadBatchInline(result.requests, &result.error,
                                          &result.bytes_read, job->priority);
-      } catch (const std::exception& error) {
-        result.error = error.what();
-        result.success = false;
       } catch (...) {
-        result.error = "SSD batch reader failed with an unknown exception";
-        result.success = false;
+        // Published workers drain in ReadBatchPosix before this point, so the
+        // future may carry the exception without leaving work behind.
+        job->completion.set_exception(std::current_exception());
+        batch_ready.notify_one();
+        continue;
       }
       result.elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
           std::chrono::steady_clock::now() - start);
@@ -676,40 +677,64 @@ struct SsdBatchReader::Impl {
         const std::lock_guard<std::mutex> lock(queue_mutex);
         completed = 0;
       }
-      for (std::size_t lane = 0; lane < count; ++lane) {
-        const auto& group = groups[base + lane];
-        std::size_t lease = std::numeric_limits<std::size_t>::max();
-        void* scratch = nullptr;
-        if (scratch_pool != nullptr) {
-          lease = scratch_pool->Acquire(priority);
-          scratch = scratch_pool->Buffer(lease);
-        } else {
-          scratch = scratch_buffers[lane];
+      std::size_t published = 0;
+      try {
+        for (std::size_t lane = 0; lane < count; ++lane) {
+          const auto& group = groups[base + lane];
+          std::size_t lease = std::numeric_limits<std::size_t>::max();
+          bool submitted = false;
+          try {
+            void* scratch = nullptr;
+            if (scratch_pool != nullptr) {
+              lease = scratch_pool->Acquire(priority);
+              scratch = scratch_pool->Buffer(lease);
+            } else {
+              scratch = scratch_buffers[lane];
+            }
+            const bool uses_scratch =
+                group.segments.size() != 1 ||
+                requests[group.segments.front().request_index].used_scratch;
+            const auto& first_request =
+                requests[group.segments.front().request_index];
+            Job job{requests,
+                    std::move(groups[base + lane].segments),
+                    group.file_offset,
+                    group.bytes,
+                    uses_scratch ? scratch : first_request.destination,
+                    uses_scratch,
+                    lease};
+            {
+              const std::lock_guard<std::mutex> lock(queue_mutex);
+              worker_queues[lane].push_back(std::move(job));
+            }
+            submitted = true;
+            ++published;
+            // Workers sleep on one shared condition variable with per-worker
+            // queues, so notify_all is required: notify_one can wake a worker
+            // whose own queue is empty, leaving this job unclaimed forever.
+            work_ready.notify_all();
+            if (fail_after_published_jobs != 0 &&
+                published == fail_after_published_jobs)
+              throw std::runtime_error("injected SSD submission failure");
+          } catch (...) {
+            if (!submitted && scratch_pool != nullptr &&
+                lease != std::numeric_limits<std::size_t>::max())
+              scratch_pool->Release(lease);
+            throw;
+          }
         }
-        const bool uses_scratch =
-            group.segments.size() != 1 ||
-            requests[group.segments.front().request_index].used_scratch;
-        const auto& first_request =
-            requests[group.segments.front().request_index];
-        Job job{requests,
-                std::move(groups[base + lane].segments),
-                group.file_offset,
-                group.bytes,
-                uses_scratch ? scratch : first_request.destination,
-                uses_scratch,
-                lease};
-        {
-          const std::lock_guard<std::mutex> lock(queue_mutex);
-          worker_queues[lane].push_back(std::move(job));
-        }
-        // Workers sleep on one shared condition variable with per-worker
-        // queues, so notify_all is required: notify_one can wake a worker
-        // whose own queue is empty, leaving this job unclaimed forever.
-        work_ready.notify_all();
-      }
-      {
         std::unique_lock<std::mutex> lock(queue_mutex);
         completion_ready.wait(lock, [&] { return completed == count; });
+      } catch (...) {
+        // Submission failed after some jobs were published. Wake and drain
+        // them so no worker keeps reading into storage the caller is about to
+        // unwind, then let the batch future carry the exception.
+        work_ready.notify_all();
+        if (published != 0) {
+          std::unique_lock<std::mutex> lock(queue_mutex);
+          completion_ready.wait(lock, [&] { return completed >= published; });
+        }
+        throw;
       }
     }
     for (const auto& request : requests) {
@@ -739,6 +764,7 @@ struct SsdBatchReader::Impl {
   std::vector<void*> scratch_buffers;
   std::size_t scratch_capacity{0};
   std::size_t max_inflight_reads{0};
+  std::size_t fail_after_published_jobs{0};
   std::shared_ptr<SsdScratchPool> scratch_pool;
   platform::PlatformFile fd{platform::kInvalidFile};
   std::mutex queue_mutex;

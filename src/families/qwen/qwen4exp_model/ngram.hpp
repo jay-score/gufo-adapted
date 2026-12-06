@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <gufo/ext/experimental/moe_streaming.hpp>
 #include <gufo/ext/gguf_reader.hpp>
 #include <memory>
 #include <mutex>
@@ -96,13 +97,17 @@ public:
   [[nodiscard]] static std::unique_ptr<NgramTable> Open(
       platform::PlatformFile file, std::uint64_t file_offset,
       std::uint64_t rows, std::uint32_t row_dim, core::GgmlType type,
-      std::string* error_msg = nullptr);
+      std::string* error_msg = nullptr,
+      std::size_t cache_bytes = std::size_t{128} * 1024 * 1024,
+      storage::SsdStats* stats = nullptr);
   /// The same reader over rows of `row_bytes` encoded bytes each, which
   /// `decoder` turns into row_dim floats.
   [[nodiscard]] static std::unique_ptr<NgramTable> OpenEncoded(
       platform::PlatformFile file, std::uint64_t file_offset,
       std::uint64_t rows, std::uint32_t row_dim, std::size_t row_bytes,
-      NgramRowDecoder decode, std::string* error_msg = nullptr);
+      NgramRowDecoder decode, std::string* error_msg = nullptr,
+      std::size_t cache_bytes = std::size_t{128} * 1024 * 1024,
+      storage::SsdStats* stats = nullptr);
 
   /// Gathers `rows.size()` rows into `out` (rows.size() * row_dim floats).
   /// Duplicate ids are read once. Returns false on any failed read.
@@ -118,12 +123,15 @@ public:
   /// `owners` partitions `rows` in order; empty leaves the gather uncounted.
   [[nodiscard]] bool StartRead(std::span<const std::uint32_t> rows,
                                std::span<float> out,
-                               std::span<const NgramGatherOwner> owners = {});
+                               std::span<const NgramGatherOwner> owners = {},
+                               bool prefill = false);
   [[nodiscard]] bool WaitRead();
 
   [[nodiscard]] std::uint32_t RowDim() const noexcept { return row_dim_; }
   [[nodiscard]] std::uint64_t Rows() const noexcept { return rows_; }
   [[nodiscard]] std::size_t RowBytes() const noexcept { return row_bytes_; }
+  /// Bytes the resident shelf holds.
+  [[nodiscard]] std::size_t CacheBytes() const noexcept;
 
 private:
   NgramTable() = default;
@@ -144,7 +152,8 @@ private:
   [[nodiscard]] static std::unique_ptr<NgramTable> OpenRows(
       platform::PlatformFile file, std::uint64_t file_offset,
       std::uint64_t rows, std::uint32_t row_dim, std::size_t row_bytes,
-      core::GgmlType type, std::string* error_msg);
+      core::GgmlType type, std::string* error_msg, std::size_t cache_bytes,
+      storage::SsdStats* stats);
   bool ReadCached(std::uint32_t row, float* dst);
   bool ReadOne(std::uint32_t row, float* dst, std::vector<std::uint8_t>& buf,
                NgramCounters* owner);
@@ -170,6 +179,9 @@ private:
   core::GgmlType type_{core::GgmlType::kIQ4_NL};
   /// OpenEncoded's decoder; empty for GGUF rows.
   NgramRowDecoder decode_;
+  storage::SsdStats* stats_{nullptr};
+  bool read_prefill_{false};
+  std::chrono::steady_clock::time_point read_started_{};
 
   // A small resident pool keeps decode-time reads from paying thread
   // creation; prefill batches fan out over the same workers.

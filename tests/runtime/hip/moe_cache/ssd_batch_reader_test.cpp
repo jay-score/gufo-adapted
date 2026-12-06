@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -276,6 +277,49 @@ void Run() {
     expected_direct ^= Pattern(byte);
   if (direct_checksum != expected_direct)
     throw std::runtime_error("direct fast-path HIP checksum mismatch");
+
+  // Fault injection: submission throws after the first job of a wave was
+  // published. Its worker must drain and return its scratch lease before the
+  // future carries the exception.
+  {
+    auto fault_pool = gufo::storage::SsdScratchPool::Create(1, 64 * 1024);
+    gufo::storage::SsdBatchReader fault_reader(
+        resources.file, {.io_threads = 4,
+                         .max_scratch_bytes = 64 * 1024,
+                         .max_inflight_reads = 4,
+                         .scratch_pool = fault_pool,
+                         .fail_after_published_jobs = 1});
+    std::vector<gufo::storage::SsdReadRequest> fault_requests(4);
+    for (std::size_t i = 0; i < fault_requests.size(); ++i) {
+      fault_requests[i] = {
+          .file_offset = ExpertOffset(i),
+          .bytes = kExpertBytes,
+          .destination = slots + i * kSlotStride,
+          .destination_capacity = kSlotStride,
+      };
+    }
+    auto future = fault_reader.SubmitBatchAsync(std::move(fault_requests));
+    bool injected = false;
+    try {
+      (void)future.get();
+    } catch (const std::runtime_error& failure) {
+      injected =
+          std::string(failure.what()).find("injected") != std::string::npos;
+    }
+    if (!injected)
+      throw std::runtime_error(
+          "submission fault did not reach the batch future");
+    auto lease_available = std::async(std::launch::async, [&] {
+      const auto lease =
+          fault_pool->Acquire(gufo::storage::SsdReadPriority::kDemand);
+      fault_pool->Release(lease);
+    });
+    if (lease_available.wait_for(std::chrono::seconds(5)) !=
+        std::future_status::ready)
+      throw std::runtime_error(
+          "published worker did not return its scratch lease");
+    lease_available.get();
+  }
   std::cout << "ssd_batch_reader_test: " << kExperts
             << " packed unaligned slots, coalesced ranges, and the aligned "
                "fast path passed byte and HIP checksums\n";

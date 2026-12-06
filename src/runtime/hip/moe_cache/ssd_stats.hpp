@@ -106,7 +106,6 @@ public:
                                bool prefill = false) noexcept;
   void RecordStorageRead(std::uint64_t bytes, std::chrono::nanoseconds elapsed,
                          bool prefill = false, bool prefetch = false) noexcept;
-  void RecordSessionWrite(std::uint64_t bytes) noexcept;
 
   /// Cold demand reads and hard-stall time that a speculative cycle's
   /// rejected tail rows forced; recorded once per verification cycle.

@@ -535,6 +535,7 @@ public:
         stats_after.support_drafted - stats_before.support_drafted;
     step.draft_accepted_tokens =
         stats_after.support_accepted - stats_before.support_accepted;
+    step.draft_verified_tokens = step.draft_tokens;
     return step;
   }
 
@@ -646,6 +647,7 @@ public:
           stats_after.support_drafted - stats_before[index].support_drafted;
       step.draft_accepted_tokens =
           stats_after.support_accepted - stats_before[index].support_accepted;
+      step.draft_verified_tokens = step.draft_tokens;
     }
     return steps;
   }

@@ -22,6 +22,8 @@ std::vector<std::uint8_t> Qwen4expCompatibilityIdentity(
     const ModelTraits& traits, std::string_view artifact_fingerprint,
     std::string_view mtp_fingerprint, bool has_mtp, std::uint32_t max_context,
     std::uint32_t max_draft_tokens, std::uint32_t decode_concurrency,
+    float cache_router_bonus, std::uint32_t cache_router_bonus_core,
+    std::uint32_t cache_router_bonus_skip_layers,
     std::string_view position_policy, std::string_view artifact_scheme,
     std::string_view draft_scheme) {
   if (!IsSha256Hex(artifact_fingerprint)) {
@@ -51,6 +53,10 @@ std::vector<std::uint8_t> Qwen4expCompatibilityIdentity(
            << Session::kSnapshotPayloadVersion << '\n'
            << "context_tokens=" << max_context << '\n'
            << "position_policy=" << position_policy << '\n'
+           << "cache_router_bonus=" << cache_router_bonus << '\n'
+           << "cache_router_bonus_core=" << cache_router_bonus_core << '\n'
+           << "cache_router_bonus_skip_layers="
+           << cache_router_bonus_skip_layers << '\n'
            << "adapters=none\n";
   if (has_mtp) {
     identity << "draft_backend=qfn-mtp-v1\n"
@@ -65,14 +71,20 @@ std::vector<std::uint8_t> Qwen4expCompatibilityIdentity(
 
 std::vector<std::uint8_t> Qwen4expProcessIdentity(
     const void* model, std::uint32_t max_context, bool use_mtp,
-    std::uint32_t max_draft_tokens, std::uint32_t decode_concurrency) {
+    std::uint32_t max_draft_tokens, std::uint32_t decode_concurrency,
+    float cache_router_bonus, std::uint32_t cache_router_bonus_core,
+    std::uint32_t cache_router_bonus_skip_layers) {
   std::ostringstream identity;
   identity << "schema=gufo-process-text-continuation-v1\n"
            << "model_instance=" << model << '\n'
            << "context_tokens=" << max_context << '\n'
            << "mtp=" << use_mtp << '\n'
            << "draft_max_tokens=" << max_draft_tokens << '\n'
-           << "draft_cost_concurrency=" << decode_concurrency << '\n';
+           << "draft_cost_concurrency=" << decode_concurrency << '\n'
+           << "cache_router_bonus=" << cache_router_bonus << '\n'
+           << "cache_router_bonus_core=" << cache_router_bonus_core << '\n'
+           << "cache_router_bonus_skip_layers="
+           << cache_router_bonus_skip_layers << '\n';
   const auto canonical = identity.str();
   return {canonical.begin(), canonical.end()};
 }

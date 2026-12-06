@@ -297,6 +297,13 @@ Session::~Session() {
   for (auto& [key, exec] : graphs_) {
     (void)hipGraphExecDestroy(exec);
   }
+  // A streamed-expert session keeps its load-time rollback reservation through
+  // every reset and restore; release it here, after the graphs that may
+  // reference those rows are gone. Non-streamed sessions already freed theirs
+  // in TrimRollback(0), so this loop is empty for them.
+  for (void* allocation : rollback_allocations_) {
+    (void)hipFree(allocation);
+  }
   state_.reset();
 }
 
@@ -525,6 +532,12 @@ void Session::TrimRollback(std::uint32_t depth) noexcept {
       ++it;
     }
   }
+  if (owner_ != nullptr && owner_->options_.streamed_experts) {
+    // Rollback rows are reserved for the session's full speculative width at
+    // CreateSession when experts stream. Trimming invalidates graphs only; it
+    // never releases device memory during a request or reset.
+    return;
+  }
   for (auto row = depth; row < rollback_depth_; ++row) {
     (void)hipFree(rollback_allocations_[row]);
     for (auto& layer : linear_) {
@@ -550,6 +563,8 @@ void Session::Reset(bool reuse_mtp) {
   chain_rows_ = 0;
   gdn_conv_pending_ = 0;
   chain_spec_ = false;
+  // Streamed experts reserve that bound at CreateSession and cannot grow it
+  // later, so TrimRollback keeps it across resets as well.
   if (!reuse_mtp || !mtp_enabled_)
     TrimRollback(0);
   snapshot_lineage_.reset();
@@ -583,10 +598,23 @@ void Session::Reset(bool reuse_mtp) {
 }
 
 Executor::~Executor() {
+  if (route_trace_binary_.is_open()) {
+    const std::uint64_t records = route_record_seq_;
+    route_trace_binary_.seekp(24, std::ios::beg);
+    route_trace_binary_.write(reinterpret_cast<const char*>(&records),
+                              sizeof(records));
+    route_trace_binary_.flush();
+  }
   // Readers write pinned staging memory; drain them before freeing it,
   // including when a forward failed before reaching PLE.
   if (ple_pending_ || prefetch_.pending) {
     (void)ngram_->WaitRead();
+  }
+  expert_cache_.reset();
+  DestroyLayerReleaseEvents();
+  if (expert_ids_ready_ != nullptr) {
+    (void)hipEventDestroy(expert_ids_ready_);
+    expert_ids_ready_ = nullptr;
   }
   (void)hipFree(batch_logits_);
   (void)hipFree(hook_park_);
@@ -634,6 +662,14 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   e->model_ = &model;
   e->ngram_ = ngram;
   e->options_ = options;
+  if (const char* env = std::getenv("GUFO_SHADOW_PROBE"))
+    e->shadow_probe_enabled_ = env[0] != '\0' && std::string_view(env) != "0";
+  e->shadow_raw_ids_enabled_ =
+      e->shadow_probe_enabled_ ||
+      (options.streamed_experts && options.shadow_prefetch_streak > 0);
+  if (e->options_.route_trace_path.empty())
+    if (const char* env = std::getenv("GUFO_EXPERT_ROUTE_TRACE"))
+      e->options_.route_trace_path = env;
   e->options_.max_batch = std::max<std::uint32_t>(1, options.max_batch);
   e->narrow_batch_ =
       options.narrow_batch == 0
@@ -664,13 +700,15 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     return nullptr;
   if (e->dflash2()) {
     const std::size_t row = std::size_t{d2::kFeat} * sizeof(_Float16);
-    if (!Check(hipMalloc(reinterpret_cast<void**>(&e->dflash_small_),
-                         kWideRows * row),
+    const std::size_t small = kWideRows * row;
+    const std::size_t wide =
+        (kMaxPassCheckpoints + 1) * kDflashPrefillRows * row;
+    if (!Check(hipMalloc(reinterpret_cast<void**>(&e->dflash_small_), small),
                "DFlash2 features", error_msg) ||
-        !Check(hipMalloc(reinterpret_cast<void**>(&e->dflash_wide_),
-                         (kMaxPassCheckpoints + 1) * kDflashPrefillRows * row),
+        !Check(hipMalloc(reinterpret_cast<void**>(&e->dflash_wide_), wide),
                "DFlash2 features", error_msg))
       return nullptr;
+    e->scratch_allocated_bytes_ += small + wide;
   }
   if (!Check(hipStreamCreate(&e->stream_), "hipStreamCreate", error_msg)) {
     return nullptr;
@@ -698,6 +736,25 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     return nullptr;
   }
   const Config& c = model.config();
+  if (!e->options_.route_trace_path.empty()) {
+    e->route_trace_.open(e->options_.route_trace_path,
+                         std::ios::out | std::ios::trunc);
+    if (!e->route_trace_) {
+      AssignError(error_msg, "failed to open expert route trace: " +
+                                 e->options_.route_trace_path);
+      return nullptr;
+    }
+  }
+  if (!e->options_.dump_routing_path.empty()) {
+    e->route_trace_binary_.open(
+        e->options_.dump_routing_path,
+        std::ios::out | std::ios::binary | std::ios::trunc);
+    if (!e->route_trace_binary_) {
+      AssignError(error_msg, "failed to open binary routing trace: " +
+                                 e->options_.dump_routing_path);
+      return nullptr;
+    }
+  }
   if (options.max_context > c.MaxContextLength()) {
     AssignError(error_msg, "executor context exceeds the model context");
     return nullptr;
@@ -715,6 +772,27 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   // Pinned host staging serves both scratch sets: T is the widest pass.
   const std::size_t T = e->options_.max_batch;
   const std::size_t Tn = e->narrow_batch_;
+  if (options.streamed_experts) {
+    // Routed-ID scratch is owned by this executor's stream pool (see mmid),
+    // not frozen process-wide; account its worst-case size in the budget and
+    // reserve pool headroom for it alongside the quantized tier's workspace.
+    const std::size_t id_rows = T * c.num_experts_used;
+    const std::size_t id_blocks = (id_rows + 255) / 256;
+    const std::size_t ids_bytes =
+        (id_rows + id_blocks * (std::size_t{c.num_experts} + 1)) *
+        sizeof(std::int32_t);
+    if (ids_bytes >
+        std::numeric_limits<std::size_t>::max() - kQfnMmqScratchReserveBytes) {
+      AssignError(error_msg, "QFN routed-ID scratch size overflows");
+      return nullptr;
+    }
+    e->qfn_workspace_bytes_ = kQfnMmqScratchReserveBytes + ids_bytes;
+    if (qwen4exp_mmq_reserve_scratch_for_stream(
+            e->stream_, e->qfn_workspace_bytes_, 1) != 0) {
+      AssignError(error_msg, "failed to reserve QFN scratch before inference");
+      return nullptr;
+    }
+  }
   e->blaslt_ = BlasLt::Create(e->stream_, error_msg);
   if (e->blaslt_ == nullptr) {
     return nullptr;
@@ -742,7 +820,9 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   const std::size_t slots = T * c.num_experts_used;
   auto& a = e->allocations_;
   Scratch& s = e->s_;
-  auto f32 = [&](std::size_t n) { return Alloc<float>(a, n, error_msg); };
+  auto f32 = [&](std::size_t n) {
+    return Alloc<float>(a, n, error_msg, &e->scratch_allocated_bytes_);
+  };
   for (void*& slot : s.x_q8) {
     slot = Alloc<std::uint8_t>(
         a,
@@ -764,11 +844,12 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   s.ctx_q8_1 = q8_1(c.AttentionQDim());
   e->hc_fused_state_ = Alloc<std::uint8_t>(
       a, e->options_.ops->hc_mix_q8_fused_state_bytes(), error_msg);
-  e->gdn_fused_state_ = Alloc<std::uint8_t>(a, GdnFusedStateBytes(), error_msg);
-  e->router_fused_state_ =
-      Alloc<std::uint8_t>(a, RouterFusedStateBytes(), error_msg);
-  e->indexer_fused_state_ =
-      Alloc<std::uint8_t>(a, IndexerFusedStateBytes(), error_msg);
+  e->gdn_fused_state_ = Alloc<std::uint8_t>(a, GdnFusedStateBytes(), error_msg,
+                                            &e->scratch_allocated_bytes_);
+  e->router_fused_state_ = Alloc<std::uint8_t>(
+      a, RouterFusedStateBytes(), error_msg, &e->scratch_allocated_bytes_);
+  e->indexer_fused_state_ = Alloc<std::uint8_t>(
+      a, IndexerFusedStateBytes(), error_msg, &e->scratch_allocated_bytes_);
   e->mask_words_ = c.SparseMaskWords(e->context_capacity_);
   // Keep score/selection traffic near the device cache size. Captured
   // verification still needs all its rows at the maximum context.
@@ -782,7 +863,8 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   s.attn_lists = Alloc<std::uint32_t>(
       a, std::size_t{kVecBatch} * (c.indexer_top_k / c.compress_ratio),
       error_msg);
-  s.attn_counts = Alloc<std::uint32_t>(a, kVecBatch, error_msg);
+  s.attn_counts = Alloc<std::uint32_t>(a, kVecBatch, error_msg,
+                                       &e->scratch_allocated_bytes_);
   if (c.ple_layer >= 0) {
     s.ple_history_scratch =
         f32(static_cast<std::size_t>(c.PleConvHistory()) * hc_dim);
@@ -808,16 +890,30 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     if (ngram)
       ngram->ReserveGather(T * c.ple_heads);
   }
-  s.expert_counts = Alloc<std::uint32_t>(a, c.num_experts, error_msg);
-  s.routed_bounds = Alloc<std::int32_t>(a, c.num_experts + 1, error_msg);
-  s.routed_cursors = Alloc<std::int32_t>(a, c.num_experts, error_msg);
+  s.expert_counts = Alloc<std::uint32_t>(a, c.num_experts, error_msg,
+                                         &e->scratch_allocated_bytes_);
+  s.routed_bounds = Alloc<std::int32_t>(a, c.num_experts + 1, error_msg,
+                                        &e->scratch_allocated_bytes_);
+  s.routed_cursors = Alloc<std::int32_t>(a, c.num_experts, error_msg,
+                                         &e->scratch_allocated_bytes_);
   // Buffers with a row per pass token, whole at the narrow width.
   if (!e->CarveRowScratch(s, Tn, [&](std::size_t bytes) -> void* {
-        return Alloc<std::uint8_t>(a, bytes, error_msg);
+        return Alloc<std::uint8_t>(a, bytes, error_msg,
+                                   &e->scratch_allocated_bytes_);
       }))
     return nullptr;
   s.logits =
       f32(static_cast<std::size_t>(e->options_.max_logit_rows) * c.vocab_size);
+  if (options.streamed_experts) {
+    e->lookahead_norm_ = f32(T * hc_dim);
+    e->lookahead_mixed_ = f32(T * hidden);
+    e->lookahead_inject_ = f32(T * c.hc_count * HcInjectParts(hidden));
+    e->lookahead_router_ = f32(T * (c.num_experts + 1));
+    e->lookahead_ids_ =
+        Alloc<std::int32_t>(a, slots, error_msg, &e->scratch_allocated_bytes_);
+    e->lookahead_weights_ =
+        Alloc<float>(a, slots, error_msg, &e->scratch_allocated_bytes_);
+  }
   {
     void* control = nullptr;
     void* tokens = nullptr;
@@ -861,16 +957,21 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
                    !model.layers().empty() &&
                    model.layers()[0].hc_ffn.down.type == GgmlType::kQ8_0;
   if (model.has_mtp() || e->dflash2()) {
-    s.mtp_argmax = Alloc<ArgmaxCandidate>(a, kArgmaxParts, error_msg);
+    s.mtp_argmax = Alloc<ArgmaxCandidate>(a, kArgmaxParts, error_msg,
+                                          &e->scratch_allocated_bytes_);
     // The draft token and its confidence (float bits), one host transfer.
-    s.mtp_token = Alloc<std::int32_t>(a, 2, error_msg);
-    s.draft_head_ids = Alloc<std::int32_t>(a, kDraftHeadRows, error_msg);
+    s.mtp_token =
+        Alloc<std::int32_t>(a, 2, error_msg, &e->scratch_allocated_bytes_);
+    s.draft_head_ids = Alloc<std::int32_t>(a, kDraftHeadRows, error_msg,
+                                           &e->scratch_allocated_bytes_);
     const auto candidate_ids = std::max<std::size_t>(
         MtpCandidateWorkspaceSize(c.vocab_size),
         e->options_.max_speculative * kArgmaxParts *
             sizeof(PenaltyArgmaxCandidate) / sizeof(std::uint32_t));
-    s.mtp_ids = Alloc<std::uint32_t>(a, candidate_ids, error_msg);
-    s.mtp_scratch_ids = Alloc<std::uint32_t>(a, candidate_ids, error_msg);
+    s.mtp_ids = Alloc<std::uint32_t>(a, candidate_ids, error_msg,
+                                     &e->scratch_allocated_bytes_);
+    s.mtp_scratch_ids = Alloc<std::uint32_t>(a, candidate_ids, error_msg,
+                                             &e->scratch_allocated_bytes_);
     // Final selection consumes intermediate IDs before writing its scores.
     // Pack those scores behind the 64 returned IDs for one host transfer.
     s.mtp_scores = reinterpret_cast<float*>(s.mtp_ids + kMtpCandidates);
@@ -892,11 +993,11 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
       e->verification_scratch_ids_ = Alloc<std::uint32_t>(
           a, rows * MtpCandidateWorkspaceSize(c.vocab_size), error_msg);
       const auto mask_words = (c.vocab_size + 31U) / 32U;
-      e->verification_allowed_masks_ =
-          Alloc<std::uint32_t>(a, rows * mask_words, error_msg);
+      e->verification_allowed_masks_ = Alloc<std::uint32_t>(
+          a, rows * mask_words, error_msg, &e->scratch_allocated_bytes_);
       const auto candidates = rows * (kMtpCandidates + kCompactPenaltyLimit);
-      e->verification_candidates_ =
-          Alloc<sampling::LogitCandidate>(a, candidates, error_msg);
+      e->verification_candidates_ = Alloc<sampling::LogitCandidate>(
+          a, candidates, error_msg, &e->scratch_allocated_bytes_);
       if (!Check(e->host_allocations_.Allocate(
                      &e->verification_allowed_masks_host_,
                      rows * mask_words * sizeof(std::uint32_t)),
@@ -911,7 +1012,43 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
                  "verification penalties", error_msg))
         return nullptr;
       e->verification_penalty_capacity_ = rows * kCompactPenaltyLimit;
+      e->scratch_allocated_bytes_ +=
+          rows * kCompactPenaltyLimit * sizeof(sampling::TokenPenalty);
       e->verification_penalty_host_.reserve(e->verification_penalty_capacity_);
+    }
+  }
+  if (options.streamed_experts) {
+    const std::size_t batch_logit_bytes =
+        std::size_t{8} *
+        std::min<std::uint32_t>(8, e->options_.max_logit_rows) * c.vocab_size *
+        sizeof(float);
+    if (!Check(hip::AllocateDevice(&e->batch_logits_, batch_logit_bytes),
+               "batch logits", error_msg)) {
+      return nullptr;
+    }
+    e->scratch_allocated_bytes_ += batch_logit_bytes;
+    if (!Check(e->host_allocations_.Allocate(&e->batch_controls_,
+                                             8 * sizeof(Session::Control)),
+               "pinned decode controls", error_msg) ||
+        !Check(e->host_allocations_.Allocate(&e->batch_candidates_host_,
+                                             8 * sizeof(MtpCandidateLogits)),
+               "pinned batch candidates", error_msg)) {
+      return nullptr;
+    }
+    for (std::size_t i = 0; i < 8; ++i)
+      std::construct_at(e->batch_candidates_host_ + i);
+    if (c.ssm_head_dim == 128 && c.ssm_conv_kernel == 4) {
+      const std::size_t batch_gdn_bytes =
+          std::size_t{c.num_layers} * 8 * sizeof(GdnBatchItem);
+      if (!Check(e->host_allocations_.Allocate(
+                     &e->batch_gdn_host_, batch_gdn_bytes, hipHostMallocMapped),
+                 "pinned batched recurrent descriptors", error_msg) ||
+          !Check(
+              hipHostGetDevicePointer(reinterpret_cast<void**>(&e->batch_gdn_),
+                                      e->batch_gdn_host_, 0),
+              "mapped batched recurrent descriptors", error_msg)) {
+        return nullptr;
+      }
     }
   }
   for (void* p : a) {
@@ -920,12 +1057,14 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     }
   }
   e->narrow_s_ = s;
+  e->pass_tokens_base_ = e->narrow_s_.tokens;
   e->scratch_rows_ = e->narrow_batch_;
   if (e->scratch_arena_) {
     // Wide passes run on a second set of the row buffers, whose pages are
     // mapped only while such passes run; every other buffer is shared.
     e->wide_s_ = s;
     if (!e->CarveRowScratch(e->wide_s_, T, [&](std::size_t bytes) {
+          e->scratch_allocated_bytes_ += bytes;
           return e->scratch_arena_->Take(bytes, 0, error_msg);
         }))
       return nullptr;
@@ -987,6 +1126,10 @@ ext::qwen::qwen4exp::Layer Executor::LayerHandle(
       &l < prompt_layers_.data() + prompt_layers_.size())
     return fn::LayerAccess::Make(
         &l, static_cast<std::uint32_t>(&l - prompt_layers_.data()));
+  if (!streamed_layers_.empty() && &l >= streamed_layers_.data() &&
+      &l < streamed_layers_.data() + streamed_layers_.size())
+    return fn::LayerAccess::Make(
+        &l, static_cast<std::uint32_t>(&l - streamed_layers_.data()));
   return fn::LayerAccess::Make(&l, fn::Layer::kMtp);
 }
 
@@ -1125,7 +1268,7 @@ bool Executor::CarveRowScratch(
     s.ple_conv = s.xn;
   }
   s.router = f32(T * (c.num_experts + 1));
-  s.ids = i32(slots);
+  s.ids = i32(shadow_raw_ids_enabled_ ? 2 * slots : slots);
   const std::size_t compact = RoutedCompactRows(slots, c.num_experts);
   s.rows_token = i32(compact);
   s.rows_slot = i32(compact);
@@ -1188,6 +1331,10 @@ void Executor::ReleaseWidePasses() const {
 bool Executor::CalibrateDecodeOverlap(std::string* error_msg) {
   decode_overlap_ = false;
   const auto& layers = model_->layers();
+  if (options_.streamed_experts ||
+      std::any_of(layers.begin(), layers.end(),
+                  [](const DeviceLayer& l) { return l.experts_streamed; }))
+    return true;
   // Only Q8_0 shared experts overlap (see Moe).
   if (std::none_of(layers.begin(), layers.end(), [](const DeviceLayer& l) {
         return l.shexp_gate.type == GgmlType::kQ8_0 &&
@@ -1241,6 +1388,1810 @@ bool Executor::CalibrateDecodeOverlap(std::string* error_msg) {
   // A tie keeps the serial layout. The layouts' outputs are identical, so
   // either choice changes only speed.
   decode_overlap_ = best[1] < best[0];
+  return true;
+}
+
+bool Executor::EnableExpertCache(
+    std::size_t budget_bytes, gufo::storage::SsdStats* stats,
+    float cache_prior_bias,
+    gufo::storage::ExpertCacheManager::VictimPolicy victim_policy,
+    std::string* error_msg, std::span<const std::uint32_t> slot_profile,
+    bool scale_slot_profile,
+    std::span<const gufo::storage::SlotMarginalCurve> demand_curves) {
+  if (expert_cache_ != nullptr || budget_bytes == 0) {
+    AssignError(error_msg, "expert cache is already enabled or has no budget");
+    return false;
+  }
+  const auto& layers = model_->layers();
+  const std::size_t num_experts = config().num_experts;
+  if (num_experts == 0 || config().num_experts_used == 0 ||
+      layers.size() > std::numeric_limits<std::size_t>::max() / num_experts ||
+      options_.max_batch >
+          std::numeric_limits<std::size_t>::max() / config().num_experts_used) {
+    AssignError(error_msg, "expert cache staging dimensions overflow");
+    return false;
+  }
+  expert_ids_capacity_ =
+      static_cast<std::size_t>(options_.max_batch) * config().num_experts_used;
+  const std::size_t map_count = layers.size() * num_experts;
+  const std::size_t staging_factor = shadow_raw_ids_enabled_ ? 2 : 1;
+  if (expert_ids_capacity_ > std::numeric_limits<std::size_t>::max() /
+                                 (staging_factor * sizeof(std::int32_t)) ||
+      map_count >
+          std::numeric_limits<std::size_t>::max() / sizeof(std::int32_t)) {
+    AssignError(error_msg, "expert cache pinned buffer size overflows");
+    return false;
+  }
+  if (!Check(host_allocations_.Allocate(
+                 &expert_ids_host_,
+                 staging_factor * expert_ids_capacity_ * sizeof(std::int32_t)),
+             "pinned router IDs", error_msg) ||
+      !Check(host_allocations_.Allocate(
+                 &expert_slot_ids_host_,
+                 expert_ids_capacity_ * sizeof(std::int32_t)),
+             "pinned expert slot IDs", error_msg) ||
+      !Check(host_allocations_.Allocate(&expert_id_to_slot_host_,
+                                        map_count * sizeof(std::int32_t),
+                                        hipHostMallocMapped),
+             "mapped expert indirection table", error_msg) ||
+      !Check(hipHostGetDevicePointer(
+                 reinterpret_cast<void**>(&expert_id_to_slot_device_),
+                 expert_id_to_slot_host_, 0),
+             "mapped expert indirection device pointer", error_msg) ||
+      !Check(hipEventCreateWithFlags(&expert_ids_ready_, hipEventDisableTiming),
+             "expert IDs ready event", error_msg)) {
+    return false;
+  }
+  const auto specs = model_->StreamedLayerSpecs();
+  expert_cache_ = gufo::storage::ExpertCacheManager::Create(
+      specs, budget_bytes, config().num_experts_used, config().num_experts,
+      std::span<std::int32_t>(expert_id_to_slot_host_, map_count), error_msg,
+      stats, cache_prior_bias, victim_policy, 1024, slot_profile,
+      scale_slot_profile, demand_curves);
+  if (expert_cache_ == nullptr)
+    return false;
+  streamed_layers_ = layers;
+  const auto& views = expert_cache_->layer_views();
+  for (std::size_t i = 0; i < streamed_layers_.size() && i < views.size();
+       ++i) {
+    if (!views[i].experts_streamed)
+      continue;
+    streamed_layers_[i].expert_cache_slots = views[i].expert_cache_slots;
+    streamed_layers_[i].ffn_gate_exps.data = views[i].device_arenas[0];
+    streamed_layers_[i].ffn_gate_exps.experts = views[i].expert_cache_slots;
+    streamed_layers_[i].ffn_up_exps.data = views[i].device_arenas[1];
+    streamed_layers_[i].ffn_up_exps.experts = views[i].expert_cache_slots;
+    streamed_layers_[i].ffn_down_exps.data = views[i].device_arenas[2];
+    streamed_layers_[i].ffn_down_exps.experts = views[i].expert_cache_slots;
+  }
+  if (!prompt_layers_.empty())
+    prompt_layers_ = streamed_layers_;
+  if (!CreateLayerReleaseEvents(layers.size(), error_msg))
+    return false;
+  if (shadow_probe_enabled_)
+    shadow_probe_layers_.resize(layers.size());
+  if (options_.shadow_prefetch_streak > 0) {
+    shadow_candidates_.resize(layers.size());
+    shadow_last_pass_.resize(layers.size());
+    shadow_evidence_.resize(layers.size());
+  }
+  gufo::storage::ExpertCacheManager::WarmupResult warmup;
+  if (!expert_cache_->Prewarm(&warmup, error_msg))
+    return false;
+  if (route_trace_.is_open()) {
+    const std::lock_guard<std::mutex> lock(route_trace_mutex_);
+    route_trace_ << "{\"format\":\"gufo-expert-route-v1\","
+                 << "\"num_experts\":" << config().num_experts << ','
+                 << "\"experts_used\":" << config().num_experts_used << ','
+                 << "\"slots_per_layer\":" << expert_cache_->slots_per_layer()
+                 << "}\n";
+    if (!route_trace_) {
+      AssignError(error_msg, "failed to write expert route trace header");
+      return false;
+    }
+  }
+  if (route_trace_binary_.is_open()) {
+    const std::lock_guard<std::mutex> lock(route_trace_mutex_);
+    const std::uint16_t version = 1;
+    const std::uint16_t header_bytes = 32;
+    const std::uint32_t num_experts_u32 = config().num_experts;
+    const std::uint32_t experts_used = config().num_experts_used;
+    const std::uint32_t num_layers = static_cast<std::uint32_t>(layers.size());
+    const std::uint32_t flags = 0x3;
+    const std::uint64_t record_count = 0;
+    route_trace_binary_.write("GURT", 4);
+    route_trace_binary_.write(reinterpret_cast<const char*>(&version),
+                              sizeof(version));
+    route_trace_binary_.write(reinterpret_cast<const char*>(&header_bytes),
+                              sizeof(header_bytes));
+    route_trace_binary_.write(reinterpret_cast<const char*>(&num_experts_u32),
+                              sizeof(num_experts_u32));
+    route_trace_binary_.write(reinterpret_cast<const char*>(&experts_used),
+                              sizeof(experts_used));
+    route_trace_binary_.write(reinterpret_cast<const char*>(&num_layers),
+                              sizeof(num_layers));
+    route_trace_binary_.write(reinterpret_cast<const char*>(&flags),
+                              sizeof(flags));
+    route_trace_binary_.write(reinterpret_cast<const char*>(&record_count),
+                              sizeof(record_count));
+    route_trace_binary_.flush();
+    if (!route_trace_binary_) {
+      AssignError(error_msg, "failed to write binary routing trace header");
+      return false;
+    }
+  }
+  std::clog << "expert_cache_prewarm slots_per_layer="
+            << expert_cache_->slots_per_layer()
+            << " bytes=" << warmup.bytes_read << " elapsed_ms="
+            << std::chrono::duration<double, std::milli>(warmup.elapsed).count()
+            << '\n';
+  return true;
+}
+
+void Executor::FinishAllExpertPrefetch() const noexcept {
+  if (expert_cache_ != nullptr)
+    expert_cache_->FinishAllPrefetch();
+}
+
+std::size_t Executor::ExpertCacheBytes() const noexcept {
+  return expert_cache_ != nullptr ? expert_cache_->allocated_bytes() : 0;
+}
+
+std::uint32_t Executor::ExpertCacheSlots() const noexcept {
+  return expert_cache_ != nullptr ? expert_cache_->slots_per_layer() : 0;
+}
+
+const DeviceLayer& Executor::Layer(std::uint32_t index) const noexcept {
+  if (!streamed_layers_.empty() && index < streamed_layers_.size())
+    return streamed_layers_[index];
+  return model_->layers()[index];
+}
+
+bool Executor::CaptureExpertIds(const std::int32_t* ids, std::size_t count,
+                                std::string* error_msg) const {
+  const std::size_t staging_capacity =
+      (shadow_raw_ids_enabled_ ? 2 : 1) * expert_ids_capacity_;
+  if (ids == nullptr || count == 0 || count > staging_capacity ||
+      expert_ids_host_ == nullptr || expert_ids_ready_ == nullptr) {
+    AssignError(error_msg, "router ID capture exceeds pinned staging capacity");
+    return false;
+  }
+  return Check(
+             hipMemcpyAsync(expert_ids_host_, ids, count * sizeof(std::int32_t),
+                            hipMemcpyDeviceToHost, stream_),
+             "router IDs download", error_msg) &&
+         Check(hipEventRecord(expert_ids_ready_, stream_),
+               "router IDs ready event", error_msg) &&
+         Check(hipEventSynchronize(expert_ids_ready_), "router IDs ready",
+               error_msg);
+}
+
+bool Executor::CreateLayerReleaseEvents(std::size_t layers,
+                                        std::string* error_msg) {
+  DestroyLayerReleaseEvents();
+  layer_release_events_.assign(layers, nullptr);
+  layer_release_pending_.assign(layers, 0);
+  pending_layer_releases_.clear();
+  for (std::size_t layer = 0; layer < layers; ++layer) {
+    if (!Check(hipEventCreateWithFlags(&layer_release_events_[layer],
+                                       hipEventDisableTiming),
+               "layer release event", error_msg)) {
+      DestroyLayerReleaseEvents();
+      return false;
+    }
+  }
+  return true;
+}
+
+void Executor::DestroyLayerReleaseEvents() {
+  for (hipEvent_t event : layer_release_events_) {
+    if (event != nullptr)
+      (void)hipEventDestroy(event);
+  }
+  layer_release_events_.clear();
+  layer_release_pending_.clear();
+  pending_layer_releases_.clear();
+}
+
+bool Executor::RecordLayerRelease(std::uint32_t layer,
+                                  std::string* error_msg) const {
+  if (expert_cache_ == nullptr || layer >= layer_release_events_.size() ||
+      layer_release_events_[layer] == nullptr) {
+    AssignError(error_msg, "layer release event is unavailable");
+    if (expert_cache_ != nullptr)
+      expert_cache_->Release(layer);
+    return false;
+  }
+  if (layer_release_pending_[layer] &&
+      !RetireLayerRelease(layer, true, error_msg)) {
+    return false;
+  }
+  if (!Check(hipEventRecord(layer_release_events_[layer], stream_),
+             "layer completion event", error_msg)) {
+    // The stream is already unhealthy; still release the pins so a failed
+    // forward cannot retain them across turns.
+    (void)hipStreamSynchronize(stream_);
+    expert_cache_->Release(layer);
+    return false;
+  }
+  layer_release_pending_[layer] = 1;
+  pending_layer_releases_.push_back(layer);
+  RetireCompletedLayerReleases();
+  while (pending_layer_releases_.size() > kMaxPendingLayerReleases) {
+    const std::uint32_t oldest = pending_layer_releases_.front();
+    if (!RetireLayerRelease(oldest, true, error_msg))
+      return false;
+    if (!pending_layer_releases_.empty() &&
+        pending_layer_releases_.front() == oldest) {
+      // The event was already retired; remove the stale queue entry.
+      pending_layer_releases_.erase(pending_layer_releases_.begin());
+    }
+  }
+  return true;
+}
+
+bool Executor::RetireLayerRelease(std::uint32_t layer, bool wait,
+                                  std::string* error_msg) const {
+  if (expert_cache_ == nullptr || layer >= layer_release_events_.size() ||
+      !layer_release_pending_[layer] ||
+      layer_release_events_[layer] == nullptr) {
+    return true;
+  }
+  if (wait) {
+    if (!Check(hipEventSynchronize(layer_release_events_[layer]),
+               "layer pin retirement", error_msg)) {
+      // A failed stream must not leave cache pins behind.
+      expert_cache_->Release(layer);
+      layer_release_pending_[layer] = 0;
+      const auto found = std::find(pending_layer_releases_.begin(),
+                                   pending_layer_releases_.end(), layer);
+      if (found != pending_layer_releases_.end())
+        pending_layer_releases_.erase(found);
+      return false;
+    }
+  } else if (hipEventQuery(layer_release_events_[layer]) != hipSuccess) {
+    return true;
+  }
+  expert_cache_->Release(layer);
+  layer_release_pending_[layer] = 0;
+  const auto found = std::find(pending_layer_releases_.begin(),
+                               pending_layer_releases_.end(), layer);
+  if (found != pending_layer_releases_.end())
+    pending_layer_releases_.erase(found);
+  return true;
+}
+
+void Executor::RetireCompletedLayerReleases() const {
+  if (expert_cache_ == nullptr || pending_layer_releases_.empty())
+    return;
+  std::size_t kept = 0;
+  for (std::size_t index = 0; index < pending_layer_releases_.size(); ++index) {
+    const std::uint32_t layer = pending_layer_releases_[index];
+    if (layer < layer_release_events_.size() && layer_release_pending_[layer] &&
+        hipEventQuery(layer_release_events_[layer]) == hipSuccess) {
+      expert_cache_->Release(layer);
+      layer_release_pending_[layer] = 0;
+      continue;
+    }
+    pending_layer_releases_[kept++] = layer;
+  }
+  pending_layer_releases_.resize(kept);
+}
+
+void Executor::DrainPendingLayerReleases() const {
+  if (expert_cache_ == nullptr)
+    return;
+  const bool any_pending =
+      std::any_of(layer_release_pending_.begin(), layer_release_pending_.end(),
+                  [](std::uint8_t pending) { return pending != 0; });
+  if (!any_pending) {
+    pending_layer_releases_.clear();
+    return;
+  }
+  // A forward always ends after the stream drains (success) or must be
+  // quiesced before returning a failure. One stream barrier is enough to make
+  // every recorded completion event safe to release, and avoids trusting an
+  // event after a stream error.
+  (void)hipStreamSynchronize(stream_);
+  // Scan every layer rather than only the queue so an exception or an earlier
+  // failure cannot leave a pending flag that outlives the forward pass.
+  for (std::size_t layer = 0; layer < layer_release_pending_.size(); ++layer) {
+    if (!layer_release_pending_[layer])
+      continue;
+    expert_cache_->Release(static_cast<std::uint32_t>(layer));
+    layer_release_pending_[layer] = 0;
+  }
+  pending_layer_releases_.clear();
+}
+
+void Executor::BeginSpeculativeDemandTelemetry(std::uint32_t rows) const {
+  verify_telemetry_rows_ = std::min(rows, kVerifyTelemetryRows);
+  for (std::uint32_t row = 0; row < kVerifyTelemetryRows; ++row) {
+    verify_row_cold_experts_[row] = 0;
+    verify_row_cold_bytes_[row] = 0;
+    verify_row_late_join_ns_[row] = 0;
+    verify_row_demand_read_ns_[row] = 0;
+  }
+}
+
+Executor::SpeculativeDemandTotals Executor::TakeSpeculativeDemandTotals(
+    std::uint32_t keep) const {
+  SpeculativeDemandTotals totals;
+  for (std::uint32_t row = 0; row < verify_telemetry_rows_; ++row) {
+    const std::uint64_t stall =
+        verify_row_late_join_ns_[row] + verify_row_demand_read_ns_[row];
+    if (row >= keep) {
+      totals.tail_cold_experts += verify_row_cold_experts_[row];
+      totals.tail_cold_bytes += verify_row_cold_bytes_[row];
+      totals.tail_stall_nanoseconds += stall;
+    } else {
+      totals.prefix_cold_experts += verify_row_cold_experts_[row];
+      totals.prefix_cold_bytes += verify_row_cold_bytes_[row];
+      totals.prefix_stall_nanoseconds += stall;
+    }
+  }
+  verify_telemetry_rows_ = 0;
+  return totals;
+}
+
+bool Executor::PrefetchCandidates(
+    std::span<const std::int32_t> candidate_tokens,
+    std::string* error_msg) const {
+  if (expert_cache_ == nullptr || candidate_tokens.empty())
+    return true;
+  const std::size_t slots = expert_cache_->slots_for_layer(0);
+  const std::size_t max_prefetch = std::min<std::size_t>(16, slots / 3);
+  if (max_prefetch == 0)
+    return true;
+  // Keep the historical layer-0 token-prior prefetch for baselines.
+  if (!expert_cache_->PrefetchTokenPriors(0, candidate_tokens, max_prefetch,
+                                          error_msg)) {
+    expert_cache_->FinishPrefetch(0);
+    return false;
+  }
+  // Lookahead already warms the next two layers. Fan token priors out to the
+  // remaining horizon with a small per-layer cap so speculative bytes stay
+  // bounded and demand slots retain their top-k headroom.
+  const std::uint32_t layer_count =
+      static_cast<std::uint32_t>(std::min<std::size_t>(
+          options_.prefetch_layers_ahead, expert_cache_->layer_count()));
+  const std::size_t fanout_slots =
+      std::min<std::size_t>({4, max_prefetch, slots / 4});
+  if (fanout_slots == 0)
+    return true;
+  for (std::uint32_t layer = 3; layer < layer_count; ++layer) {
+    if (!expert_cache_->PrefetchTokenPriors(layer, candidate_tokens,
+                                            fanout_slots, error_msg)) {
+      expert_cache_->FinishPrefetch(layer);
+      return false;
+    }
+  }
+  return true;
+}
+
+void Executor::RecordShadowProbe(std::uint32_t layer, std::uint32_t rows,
+                                 std::uint32_t used) const noexcept {
+  if (!shadow_probe_enabled_ || layer >= shadow_probe_layers_.size() ||
+      rows == 0 || used == 0 || expert_ids_host_ == nullptr ||
+      expert_id_to_slot_host_ == nullptr) {
+    return;
+  }
+  const std::uint32_t num_experts = config().num_experts;
+  if (num_experts == 0 || num_experts > 512)
+    return;
+  auto& st = shadow_probe_layers_[layer];
+  const std::uint64_t pass = ++st.decode_passes;
+  if (rows >= 2)
+    ++st.multirow_passes;
+  st.row0_selections += used;
+  st.all_rows_selections += static_cast<std::uint64_t>(rows) * used;
+
+  const std::size_t id_count = static_cast<std::size_t>(rows) * used;
+  const std::int32_t* biased_base = expert_ids_host_;
+  const std::int32_t* raw_base = expert_ids_host_ + id_count;
+  const std::int32_t* slot_map =
+      expert_id_to_slot_host_ + static_cast<std::size_t>(layer) * num_experts;
+
+  std::array<std::uint8_t, 512> row0_overridden_nonres_set{};
+  std::array<std::uint8_t, 512> anyrow_overridden_nonres_set{};
+  std::array<std::uint8_t, 512> row0_sync_miss_set{};
+  std::array<std::uint8_t, 512> anyrow_sync_miss_set{};
+  std::array<std::uint8_t, 512> early_override_rows{};
+  std::array<std::uint8_t, 512> all_override_rows{};
+  // Best (lowest) unbiased raw-router rank at which the expert appeared while
+  // suppressed by the residency bonus. `raw_ids` is written in descending
+  // probability order, so slot 0 is the #1 raw expert.
+  std::array<std::uint8_t, 512> raw_rank_best;
+  raw_rank_best.fill(0xFF);
+
+  for (std::uint32_t r = 0; r < rows; ++r) {
+    const std::int32_t* b_row =
+        biased_base + static_cast<std::size_t>(r) * used;
+    const std::int32_t* u_row = raw_base + static_cast<std::size_t>(r) * used;
+    for (std::uint32_t s = 0; s < used; ++s) {
+      const std::int32_t be = b_row[s];
+      if (be >= 0 && static_cast<std::uint32_t>(be) < num_experts) {
+        if (slot_map[be] < 0) {
+          anyrow_sync_miss_set[static_cast<std::size_t>(be)] = 1;
+          if (r == 0)
+            row0_sync_miss_set[static_cast<std::size_t>(be)] = 1;
+        }
+      }
+    }
+    for (std::uint32_t s = 0; s < used; ++s) {
+      const std::int32_t ue = u_row[s];
+      if (ue < 0 || static_cast<std::uint32_t>(ue) >= num_experts)
+        continue;
+      bool in_biased = false;
+      for (std::uint32_t bs = 0; bs < used; ++bs) {
+        if (b_row[bs] == ue) {
+          in_biased = true;
+          break;
+        }
+      }
+      if (in_biased)
+        continue;
+      if (s < raw_rank_best[static_cast<std::size_t>(ue)])
+        raw_rank_best[static_cast<std::size_t>(ue)] =
+            static_cast<std::uint8_t>(s);
+      if (r == 0)
+        ++st.row0_overridden_any;
+      if (slot_map[ue] < 0) {
+        ++st.all_rows_overridden_nonres;
+        anyrow_overridden_nonres_set[static_cast<std::size_t>(ue)] = 1;
+        ++all_override_rows[static_cast<std::size_t>(ue)];
+        if (r <= 2)
+          ++early_override_rows[static_cast<std::size_t>(ue)];
+        if (r == 0) {
+          ++st.row0_overridden_nonres;
+          row0_overridden_nonres_set[static_cast<std::size_t>(ue)] = 1;
+        }
+      }
+    }
+  }
+
+  for (std::uint32_t e = 0; e < num_experts; ++e) {
+    const bool ov_any = anyrow_overridden_nonres_set[e] != 0;
+    const bool miss_any = anyrow_sync_miss_set[e] != 0;
+    const bool ov_r0 = row0_overridden_nonres_set[e] != 0;
+    const bool miss_r0 = row0_sync_miss_set[e] != 0;
+
+    // 1. Evaluate pending MTP quorum conversions from pass T-2 or T-1.
+    const bool q_early2 = early_override_rows[e] >= 2;
+    const bool q_all2 = all_override_rows[e] >= 2;
+    const bool q_all3 = all_override_rows[e] >= 3;
+    const std::uint64_t prior_any = st.last_override_pass_anyrow[e];
+    const bool w4_any = ov_any && prior_any != 0 && pass - prior_any <= 4;
+    const bool rule_ok[ShadowProbeLayer::kTriggerRules] = {
+        w4_any, q_early2 && w4_any, q_all3, q_all2 && w4_any};
+    const auto trigger_cell =
+        [&](std::uint32_t c) -> ShadowProbeLayer::TriggerCell& {
+      return st.trigger_cells[c / ShadowProbeLayer::kTriggerRules]
+                             [c % ShadowProbeLayer::kTriggerRules];
+    };
+    const auto check_quorum_conv =
+        [&](std::uint64_t& pending_pass, std::uint8_t& mask,
+            std::uint64_t& conv_ov, std::uint64_t& conv_miss,
+            std::uint64_t& conv_either) {
+          if (pending_pass == 0)
+            return;
+          if (pass - pending_pass > 2) {
+            pending_pass = 0;
+            mask = 0;
+            return;
+          }
+          if (ov_any && (mask & 1u) == 0) {
+            ++conv_ov;
+            if (mask == 0)
+              ++conv_either;
+            mask |= 1u;
+          }
+          if (miss_any && (mask & 2u) == 0) {
+            ++conv_miss;
+            if (mask == 0)
+              ++conv_either;
+            mask |= 2u;
+          }
+        };
+    check_quorum_conv(st.pending_q_early2_pass[e], st.pending_q_early2_mask[e],
+                      st.q_early2_conv_override, st.q_early2_conv_miss,
+                      st.q_early2_conv_either);
+    check_quorum_conv(st.pending_q_all2_pass[e], st.pending_q_all2_mask[e],
+                      st.q_all2_conv_override, st.q_all2_conv_miss,
+                      st.q_all2_conv_either);
+    check_quorum_conv(st.pending_q_all3_pass[e], st.pending_q_all3_mask[e],
+                      st.q_all3_conv_override, st.q_all3_conv_miss,
+                      st.q_all3_conv_either);
+
+    // 2. Check override -> sync cold miss within 4 decode passes.
+    if (miss_r0) {
+      ++st.row0_sync_misses;
+      if (st.last_override_pass_row0[e] != 0 &&
+          pass - st.last_override_pass_row0[e] <= 4) {
+        ++st.override_to_sync_miss_w4_row0;
+      }
+    }
+    if (miss_any) {
+      ++st.all_rows_sync_misses;
+      if (st.last_override_pass_anyrow[e] != 0 &&
+          pass - st.last_override_pass_anyrow[e] <= 4) {
+        ++st.override_to_sync_miss_w4_anyrow;
+      }
+      // Attribute telegraphed misses to trigger cells that fired in the
+      // previous 4 passes. Consuming the timestamp keeps each miss counted
+      // once per cell so `miss_hits / triggers` stays a true precision.
+      for (std::uint32_t c = 0; c < ShadowProbeLayer::kTriggerCells; ++c) {
+        const std::uint64_t last = st.trigger_last[c][e];
+        if (last != 0 && pass - last <= 4) {
+          ++trigger_cell(c).miss_hits;
+          st.trigger_last[c][e] = 0;
+        }
+      }
+    }
+
+    // 3. Cross-step streak and window-4 repeat on row 0.
+    if (ov_r0) {
+      const std::uint64_t prev = st.last_override_pass_row0[e];
+      if (prev != 0 && pass - prev <= 4) {
+        ++st.w4_repeats;
+        if (pass - prev > 1)
+          ++st.w4_nonconsec_repeats;
+      }
+      st.last_override_pass_row0[e] = pass;
+      const std::uint16_t cur = ++st.streak[e];
+      ++st.s1;
+      if (cur == 2)
+        ++st.s2;
+      else if (cur == 3)
+        ++st.s3;
+      else if (cur >= 4)
+        ++st.s4_plus;
+    } else {
+      st.streak[e] = 0;
+    }
+
+    if (ov_any)
+      st.last_override_pass_anyrow[e] = pass;
+
+    // 4. Arm new intra-batch MTP quorum events on this pass.
+    if (early_override_rows[e] >= 2) {
+      ++st.q_early2_events;
+      st.pending_q_early2_pass[e] = pass;
+      st.pending_q_early2_mask[e] = 0;
+    }
+    if (all_override_rows[e] >= 2) {
+      ++st.q_all2_events;
+      st.pending_q_all2_pass[e] = pass;
+      st.pending_q_all2_mask[e] = 0;
+    }
+    if (all_override_rows[e] >= 3) {
+      ++st.q_all3_events;
+      st.pending_q_all3_pass[e] = pass;
+      st.pending_q_all3_mask[e] = 0;
+    }
+
+    // 5. Score candidate shadow-prefetch trigger rules. Rank index `ri`
+    // admits unbiased raw slots `0..kTriggerRanks[ri]`.
+    if (ov_any && (st.trigger_prev_mask[e] & 0xFFFFFu) != 0) {
+      for (std::uint32_t c = 0; c < ShadowProbeLayer::kTriggerCells; ++c) {
+        if ((st.trigger_prev_mask[e] & (1u << c)) != 0)
+          ++trigger_cell(c).next_pass_repeat;
+      }
+    }
+    std::uint32_t mask = 0;
+    if (ov_any && raw_rank_best[e] != 0xFF) {
+      constexpr std::uint32_t kRanks[ShadowProbeLayer::kTriggerRanks] = {
+          1, 2, 3, 4, 9};
+      const std::uint8_t rank = raw_rank_best[e];
+      for (std::uint32_t ri = 0; ri < ShadowProbeLayer::kTriggerRanks; ++ri) {
+        if (rank > kRanks[ri])
+          continue;
+        for (std::uint32_t rule = 0; rule < ShadowProbeLayer::kTriggerRules;
+             ++rule) {
+          if (!rule_ok[rule])
+            continue;
+          const std::uint32_t c = ri * ShadowProbeLayer::kTriggerRules + rule;
+          ++trigger_cell(c).triggers;
+          st.trigger_last[c][e] = pass;
+          mask |= 1u << c;
+        }
+      }
+    }
+    st.trigger_prev_mask[e] = mask;
+  }
+}
+
+void Executor::RecordShadowCandidates(std::uint32_t layer, std::uint32_t rows,
+                                      std::uint32_t used) const noexcept {
+  if (options_.shadow_prefetch_streak == 0 || prefill_phase ||
+      layer >= shadow_candidates_.size() || rows == 0 || used == 0 ||
+      expert_ids_host_ == nullptr || expert_id_to_slot_host_ == nullptr)
+    return;
+  const std::uint32_t num_experts = config().num_experts;
+  if (num_experts == 0 || num_experts > 512)
+    return;
+  if (layer == 0)
+    ++shadow_pass_;
+  const std::uint64_t pass = shadow_pass_;
+  if (pass == 0)
+    return;
+  const std::size_t id_count = static_cast<std::size_t>(rows) * used;
+  const std::int32_t* biased_base = expert_ids_host_;
+  const std::int32_t* raw_base = expert_ids_host_ + id_count;
+  const std::int32_t* slot_map =
+      expert_id_to_slot_host_ + static_cast<std::size_t>(layer) * num_experts;
+  const std::uint32_t max_rank =
+      std::min<std::uint32_t>(options_.shadow_prefetch_max_rank, 31);
+
+  // A single-session verify pass keeps per-row evidence: the accepted prefix
+  // is only known after the forward, so the persistent streak state must not
+  // be advanced here. The evidence is tagged with this pass and consumed by
+  // ResolveShadowPass(accepted_rows).
+  ShadowEvidence* evidence = nullptr;
+  if (shadow_verify_pass_ && layer < shadow_evidence_.size()) {
+    evidence = &shadow_evidence_[layer];
+    if (evidence->seen_rows.size() != num_experts) {
+      evidence->seen_rows.assign(num_experts, 0);
+      evidence->low_rank_rows.assign(num_experts, 0);
+    } else if (evidence->pass != pass) {
+      std::fill(evidence->seen_rows.begin(), evidence->seen_rows.end(), 0);
+      std::fill(evidence->low_rank_rows.begin(), evidence->low_rank_rows.end(),
+                0);
+    }
+    evidence->pass = pass;
+  }
+
+  std::array<std::uint8_t, 512> row_hits{};
+  std::array<std::uint8_t, 512> rank_best;
+  rank_best.fill(0xFF);
+  for (std::uint32_t r = 0; r < rows; ++r) {
+    const std::int32_t* b_row =
+        biased_base + static_cast<std::size_t>(r) * used;
+    const std::int32_t* u_row = raw_base + static_cast<std::size_t>(r) * used;
+    for (std::uint32_t s = 0; s < used; ++s) {
+      const std::int32_t ue = u_row[s];
+      if (ue < 0 || static_cast<std::uint32_t>(ue) >= num_experts)
+        continue;
+      bool in_biased = false;
+      for (std::uint32_t bs = 0; bs < used; ++bs) {
+        if (b_row[bs] == ue) {
+          in_biased = true;
+          break;
+        }
+      }
+      if (in_biased)
+        continue;
+      const auto expert = static_cast<std::size_t>(ue);
+      if (row_hits[expert] != 0xFF)
+        ++row_hits[expert];
+      if (s < rank_best[expert])
+        rank_best[expert] = static_cast<std::uint8_t>(s);
+      if (evidence != nullptr && r < 64) {
+        evidence->seen_rows[expert] |= std::uint64_t{1} << r;
+        if (s <= max_rank)
+          evidence->low_rank_rows[expert] |= std::uint64_t{1} << r;
+      }
+    }
+  }
+
+  const std::uint32_t streak = options_.shadow_prefetch_streak;
+  auto& out = shadow_candidates_[layer];
+  out.count = 0;
+  // Queue at most kShadowCandidateCap experts, best unbiased rank first. On a
+  // verify pass this is a provisional intra-pass prefetch; only
+  // ResolveShadowPass() commits it against the accepted prefix.
+  for (std::uint32_t rank = 0;
+       rank <= max_rank && out.count < kShadowCandidateCap; ++rank) {
+    std::int32_t chosen = -1;
+    for (std::uint32_t e = 0; e < num_experts; ++e) {
+      const auto expert = static_cast<std::size_t>(e);
+      if (row_hits[expert] < streak || rank_best[expert] != rank)
+        continue;
+      if (slot_map[expert] >= 0)
+        continue;
+      chosen = static_cast<std::int32_t>(e);
+      break;
+    }
+    if (chosen < 0)
+      continue;
+    auto& last = shadow_last_pass_[layer][static_cast<std::size_t>(chosen)];
+    if (last != 0 && pass - last < 2) {
+      ++shadow_skipped_cooldown_;
+      continue;
+    }
+    out.experts[out.count++] = chosen;
+    ++shadow_queued_;
+    if (evidence != nullptr) {
+      ++shadow_provisional_queued_;
+    } else {
+      last = pass;
+    }
+  }
+  if (evidence != nullptr && options_.shadow_accepted_only)
+    out.count = 0;
+  for (std::uint32_t e = 0; e < num_experts; ++e) {
+    const auto expert = static_cast<std::size_t>(e);
+    if (row_hits[expert] >= streak && rank_best[expert] > max_rank &&
+        slot_map[expert] < 0)
+      ++shadow_skipped_rank_;
+  }
+}
+
+void Executor::ResolveShadowPass(std::uint32_t accepted_rows) const noexcept {
+  ++shadow_resolve_calls_;
+  if (options_.shadow_prefetch_streak == 0 || !shadow_verify_pass_ ||
+      shadow_evidence_.empty() || accepted_rows == 0 ||
+      expert_id_to_slot_host_ == nullptr)
+    return;
+  ++shadow_resolve_verify_;
+  const std::uint32_t num_experts = config().num_experts;
+  if (num_experts == 0 || num_experts > 512)
+    return;
+  const std::uint64_t accepted = accepted_rows >= 64
+                                     ? ~std::uint64_t{0}
+                                     : (std::uint64_t{1} << accepted_rows) - 1;
+  const std::uint32_t streak = options_.shadow_prefetch_streak;
+  const std::uint64_t pass = shadow_pass_;
+  for (std::size_t layer = 0;
+       layer < shadow_evidence_.size() && layer < shadow_last_pass_.size();
+       ++layer) {
+    ShadowEvidence& evidence = shadow_evidence_[layer];
+    if (evidence.pass != pass || evidence.seen_rows.empty())
+      continue;
+    ++shadow_resolve_layers_;
+    const std::int32_t* slot_map =
+        expert_id_to_slot_host_ + layer * num_experts;
+    for (std::uint32_t e = 0; e < num_experts; ++e) {
+      const auto expert = static_cast<std::size_t>(e);
+      const std::uint64_t seen = evidence.seen_rows[expert];
+      const std::uint64_t low_rank = evidence.low_rank_rows[expert];
+      const auto accepted_hits =
+          static_cast<std::uint32_t>(std::popcount(seen & accepted));
+      const bool low_rank_accepted = (low_rank & accepted) != 0;
+      if (accepted_hits >= streak && low_rank_accepted)
+        ++shadow_accepted_evidence_;
+      if (slot_map[expert] < 0 && accepted_hits >= streak &&
+          low_rank_accepted) {
+        auto& last = shadow_last_pass_[layer][expert];
+        if (last != 0 && pass - last < 2) {
+          ++shadow_skipped_cooldown_;
+          continue;
+        }
+        last = pass;
+        ++shadow_accepted_queued_;
+      }
+      if (static_cast<std::uint32_t>(std::popcount(seen)) >= streak &&
+          low_rank != 0 && accepted_hits < streak) {
+        ++shadow_tail_evidence_;
+        if (slot_map[expert] < 0)
+          ++shadow_tail_only_;
+      }
+    }
+    evidence.pass = 0;
+  }
+}
+
+void Executor::AppendShadowPrediction(
+    std::uint32_t target, std::vector<LookaheadPrediction>* predictions,
+    bool consume) const {
+  if (predictions == nullptr || target >= shadow_candidates_.size() ||
+      expert_cache_ == nullptr || prefill_phase)
+    return;
+  auto& candidates = shadow_candidates_[target];
+  if (candidates.count == 0)
+    return;
+  LookaheadPrediction* prediction = nullptr;
+  for (auto& existing : *predictions) {
+    if (existing.layer == target) {
+      prediction = &existing;
+      break;
+    }
+  }
+  if (prediction == nullptr) {
+    LookaheadPrediction fresh;
+    fresh.layer = target;
+    fresh.max_slots =
+        std::min<std::size_t>(16, expert_cache_->slots_for_layer(target) / 3);
+    predictions->push_back(std::move(fresh));
+    prediction = &predictions->back();
+  }
+  for (std::uint32_t i = 0; i < candidates.count; ++i) {
+    const std::int32_t expert = candidates.experts[i];
+    if (expert < 0)
+      continue;
+    if (std::find(prediction->expert_ids.begin(), prediction->expert_ids.end(),
+                  expert) != prediction->expert_ids.end())
+      continue;
+    // Repeat the id so Prefetch's frequency ordering ranks the shadow
+    // candidate ahead of resident-heavy lookahead hits, while its frequency
+    // map still issues at most one read.
+    prediction->expert_ids.insert(prediction->expert_ids.end(),
+                                  kShadowPrefetchCopies, expert);
+    ++shadow_submitted_;
+  }
+  if (consume)
+    candidates.count = 0;
+}
+
+std::string Executor::ShadowProbeReport() const {
+  if (!shadow_probe_enabled_ || shadow_probe_layers_.empty())
+    return {};
+  ShadowProbeLayer tot{};
+  for (const auto& l : shadow_probe_layers_) {
+    tot.decode_passes = std::max(tot.decode_passes, l.decode_passes);
+    tot.multirow_passes = std::max(tot.multirow_passes, l.multirow_passes);
+    tot.row0_selections += l.row0_selections;
+    tot.all_rows_selections += l.all_rows_selections;
+    tot.row0_overridden_any += l.row0_overridden_any;
+    tot.row0_overridden_nonres += l.row0_overridden_nonres;
+    tot.all_rows_overridden_nonres += l.all_rows_overridden_nonres;
+    tot.row0_sync_misses += l.row0_sync_misses;
+    tot.all_rows_sync_misses += l.all_rows_sync_misses;
+    tot.s1 += l.s1;
+    tot.s2 += l.s2;
+    tot.s3 += l.s3;
+    tot.s4_plus += l.s4_plus;
+    tot.w4_repeats += l.w4_repeats;
+    tot.w4_nonconsec_repeats += l.w4_nonconsec_repeats;
+    tot.override_to_sync_miss_w4_row0 += l.override_to_sync_miss_w4_row0;
+    tot.override_to_sync_miss_w4_anyrow += l.override_to_sync_miss_w4_anyrow;
+    tot.q_early2_events += l.q_early2_events;
+    tot.q_all2_events += l.q_all2_events;
+    tot.q_all3_events += l.q_all3_events;
+    tot.q_early2_conv_override += l.q_early2_conv_override;
+    tot.q_early2_conv_miss += l.q_early2_conv_miss;
+    tot.q_early2_conv_either += l.q_early2_conv_either;
+    tot.q_all2_conv_override += l.q_all2_conv_override;
+    tot.q_all2_conv_miss += l.q_all2_conv_miss;
+    tot.q_all2_conv_either += l.q_all2_conv_either;
+    tot.q_all3_conv_override += l.q_all3_conv_override;
+    tot.q_all3_conv_miss += l.q_all3_conv_miss;
+    tot.q_all3_conv_either += l.q_all3_conv_either;
+    for (std::uint32_t ri = 0; ri < ShadowProbeLayer::kTriggerRanks; ++ri) {
+      for (std::uint32_t rule = 0; rule < ShadowProbeLayer::kTriggerRules;
+           ++rule) {
+        const auto& src = l.trigger_cells[ri][rule];
+        auto& dst = tot.trigger_cells[ri][rule];
+        dst.triggers += src.triggers;
+        dst.miss_hits += src.miss_hits;
+        dst.next_pass_repeat += src.next_pass_repeat;
+      }
+    }
+  }
+  const auto pct = [](std::uint64_t num, std::uint64_t den) -> double {
+    return den != 0
+               ? (100.0 * static_cast<double>(num) / static_cast<double>(den))
+               : 0.0;
+  };
+  std::ostringstream out;
+  out << std::fixed << std::setprecision(2) << "shadow_override_probe\n"
+      << "  decode_passes_per_layer:        " << tot.decode_passes
+      << " (multirow=" << tot.multirow_passes << ")\n"
+      << "  row0_selections:                " << tot.row0_selections << '\n'
+      << "  all_rows_selections:            " << tot.all_rows_selections << '\n'
+      << "  row0_overridden_nonres:         " << tot.row0_overridden_nonres
+      << " (" << pct(tot.row0_overridden_nonres, tot.row0_selections) << "%)\n"
+      << "  all_rows_overridden_nonres:     " << tot.all_rows_overridden_nonres
+      << " (" << pct(tot.all_rows_overridden_nonres, tot.all_rows_selections)
+      << "%)\n"
+      << "  cross_step_streaks_row0:        s1=" << tot.s1 << " s2=" << tot.s2
+      << " (" << pct(tot.s2, tot.s1) << "%) s3=" << tot.s3 << " ("
+      << pct(tot.s3, tot.s1) << "%) s4+=" << tot.s4_plus << " ("
+      << pct(tot.s4_plus, tot.s1) << "%)\n"
+      << "  cross_step_window4_row0:        total=" << tot.w4_repeats << " ("
+      << pct(tot.w4_repeats, tot.s1)
+      << "%) non_consec=" << tot.w4_nonconsec_repeats << " ("
+      << pct(tot.w4_nonconsec_repeats, tot.s1) << "%)\n"
+      << "  override_to_sync_miss_w4_row0:  "
+      << tot.override_to_sync_miss_w4_row0 << " / " << tot.row0_sync_misses
+      << " (" << pct(tot.override_to_sync_miss_w4_row0, tot.row0_sync_misses)
+      << "%)\n"
+      << "  override_to_sync_miss_w4_any:   "
+      << tot.override_to_sync_miss_w4_anyrow << " / "
+      << tot.all_rows_sync_misses << " ("
+      << pct(tot.override_to_sync_miss_w4_anyrow, tot.all_rows_sync_misses)
+      << "%)\n"
+      << "  mtp_quorum_early_r0_2_ge2:      events=" << tot.q_early2_events
+      << " next2_override=" << tot.q_early2_conv_override << " ("
+      << pct(tot.q_early2_conv_override, tot.q_early2_events)
+      << "%) next2_sync_miss=" << tot.q_early2_conv_miss << " ("
+      << pct(tot.q_early2_conv_miss, tot.q_early2_events)
+      << "%) next2_either=" << tot.q_early2_conv_either << " ("
+      << pct(tot.q_early2_conv_either, tot.q_early2_events) << "%)\n"
+      << "  mtp_quorum_all_rows_ge2:        events=" << tot.q_all2_events
+      << " next2_override=" << tot.q_all2_conv_override << " ("
+      << pct(tot.q_all2_conv_override, tot.q_all2_events)
+      << "%) next2_sync_miss=" << tot.q_all2_conv_miss << " ("
+      << pct(tot.q_all2_conv_miss, tot.q_all2_events)
+      << "%) next2_either=" << tot.q_all2_conv_either << " ("
+      << pct(tot.q_all2_conv_either, tot.q_all2_events) << "%)\n"
+      << "  mtp_quorum_all_rows_ge3:        events=" << tot.q_all3_events
+      << " next2_override=" << tot.q_all3_conv_override << " ("
+      << pct(tot.q_all3_conv_override, tot.q_all3_events)
+      << "%) next2_sync_miss=" << tot.q_all3_conv_miss << " ("
+      << pct(tot.q_all3_conv_miss, tot.q_all3_events)
+      << "%) next2_either=" << tot.q_all3_conv_either << " ("
+      << pct(tot.q_all3_conv_either, tot.q_all3_events) << "%)\n"
+      << "  shadow_trigger_grid (per-cell recall vs tele_any="
+      << tot.override_to_sync_miss_w4_anyrow
+      << "; trig/pass counts events per decode pass over all layers):\n";
+  {
+    constexpr const char* kRuleNames[ShadowProbeLayer::kTriggerRules] = {
+        "w4_any", "q_e2&w4", "q_all3", "q_all2&w4"};
+    constexpr std::uint32_t kRanks[ShadowProbeLayer::kTriggerRanks] = {1, 2, 3,
+                                                                       4, 9};
+    for (std::uint32_t rule = 0; rule < ShadowProbeLayer::kTriggerRules;
+         ++rule) {
+      out << "    rule=" << kRuleNames[rule] << '\n';
+      for (std::uint32_t ri = 0; ri < ShadowProbeLayer::kTriggerRanks; ++ri) {
+        const auto& cell = tot.trigger_cells[ri][rule];
+        out << "      R<=" << kRanks[ri] << "  triggers=" << cell.triggers
+            << " ("
+            << (tot.decode_passes != 0
+                    ? static_cast<double>(cell.triggers) /
+                          static_cast<double>(tot.decode_passes)
+                    : 0.0)
+            << "/pass) recall="
+            << pct(cell.miss_hits, tot.override_to_sync_miss_w4_anyrow)
+            << "% precision=" << pct(cell.miss_hits, cell.triggers)
+            << "% next_pass_repeat="
+            << pct(cell.next_pass_repeat, cell.triggers) << "%\n";
+      }
+    }
+  }
+  out << "  per_layer (s1/s2/w4/q_e2/q_a2/q_a3/miss_w4_any/misses_any):";
+  for (std::size_t i = 0; i < shadow_probe_layers_.size(); ++i) {
+    const auto& l = shadow_probe_layers_[i];
+    out << " L" << i << '=' << l.s1 << '/' << l.s2 << '/' << l.w4_repeats << '/'
+        << l.q_early2_events << '/' << l.q_all2_events << '/' << l.q_all3_events
+        << '/' << l.override_to_sync_miss_w4_anyrow << '/'
+        << l.all_rows_sync_misses;
+  }
+  out << '\n';
+  return out.str();
+}
+
+std::string Executor::ShadowPrefetchReport() const {
+  if (options_.shadow_prefetch_streak == 0)
+    return {};
+  std::ostringstream out;
+  out << "shadow_prefetch\n"
+      << "  streak:                  " << options_.shadow_prefetch_streak
+      << '\n'
+      << "  max_rank:                " << options_.shadow_prefetch_max_rank
+      << '\n'
+      << "  accepted_only:           "
+      << (options_.shadow_accepted_only ? "yes" : "no") << '\n'
+      << "  shadow_queued:           " << shadow_queued_ << '\n'
+      << "  shadow_submitted:        " << shadow_submitted_ << '\n'
+      << "  shadow_provisional:      " << shadow_provisional_queued_ << '\n'
+      << "  shadow_accepted:         " << shadow_accepted_queued_ << '\n'
+      << "  shadow_tail_only:        " << shadow_tail_only_ << '\n'
+      << "  shadow_resolve_calls:    " << shadow_resolve_calls_ << '\n'
+      << "  shadow_resolve_verify:   " << shadow_resolve_verify_ << '\n'
+      << "  shadow_resolve_layers:   " << shadow_resolve_layers_ << '\n'
+      << "  shadow_accepted_evidence:" << shadow_accepted_evidence_ << '\n'
+      << "  shadow_tail_evidence:    " << shadow_tail_evidence_ << '\n'
+
+      << "  shadow_skipped_cooldown: " << shadow_skipped_cooldown_ << '\n'
+      << "  shadow_skipped_rank:     " << shadow_skipped_rank_ << '\n';
+  return out.str();
+}
+
+bool Executor::PredictLookahead(const DeviceLayer& layer, const float* residual,
+                                std::uint32_t rows,
+                                std::vector<LookaheadPrediction>* predictions,
+                                std::string* error_msg) const {
+  if (expert_cache_ == nullptr || !layer.experts_streamed || rows == 0)
+    return true;
+  if (predictions == nullptr) {
+    AssignError(error_msg, "lookahead prediction output is null");
+    return false;
+  }
+  predictions->clear();
+  predictions->reserve(3);
+  const Config& c = config();
+  const std::uint32_t first = layer.layer_index + 1;
+  // Layers 0 and 1 have no preceding layer in the same pass; warm them from
+  // the tail of the current pass for the next one.
+  const std::uint32_t wrap_target =
+      c.num_layers >= 2 && layer.layer_index == c.num_layers - 2
+          ? 0
+          : (c.num_layers >= 2 && layer.layer_index == c.num_layers - 1
+                 ? 1
+                 : c.num_layers);
+  if (first >= c.num_layers) {
+    if (wrap_target < c.num_layers)
+      AppendShadowPrediction(wrap_target, predictions, true);
+    return true;
+  }
+  const std::size_t prefetch_limit =
+      std::min<std::size_t>(16, expert_cache_->slots_for_layer(first) / 3);
+  if (prefetch_limit == 0)
+    return true;
+  if (residual == nullptr || lookahead_norm_ == nullptr ||
+      lookahead_mixed_ == nullptr || lookahead_inject_ == nullptr ||
+      lookahead_router_ == nullptr || lookahead_ids_ == nullptr ||
+      lookahead_weights_ == nullptr) {
+    AssignError(error_msg, "lookahead router scratch is not allocated");
+    return false;
+  }
+
+  const Scratch base = s_;
+  const std::uint32_t base_inject_parts = inject_parts_;
+  const auto restore_scratch = [&] {
+    UseScratch(base);
+    inject_parts_ = base_inject_parts;
+  };
+  Scratch lookahead = base;
+  lookahead.xn = lookahead_norm_;
+  lookahead.mixed = lookahead_mixed_;
+  lookahead.inject = lookahead_inject_;
+  const std::size_t id_count =
+      static_cast<std::size_t>(rows) * c.num_experts_used;
+  for (std::uint32_t distance = 1; distance <= 2; ++distance) {
+    if (distance > c.num_layers - first)
+      break;
+    const std::uint32_t target_index = first + distance - 1;
+    const DeviceLayer& target = Layer(target_index);
+    if (!target.experts_streamed || target.hc_ffn.norm.empty() ||
+        target.hc_ffn.down.empty() || target.hc_ffn.up.empty() ||
+        target.router.empty())
+      continue;
+
+    UseScratch(lookahead);
+    const bool prepared =
+        HcMix(target.hc_ffn, residual, false, s_.mixed, s_.inject, rows,
+              error_msg) &&
+        Dense(target.router, s_.mixed, lookahead_router_, rows, error_msg);
+    if (!prepared) {
+      restore_scratch();
+      return false;
+    }
+    const std::int32_t* residency = nullptr;
+    if (options_.cache_router_bonus != 0.0F &&
+        expert_id_to_slot_device_ != nullptr &&
+        target_index >= options_.cache_router_bonus_skip_layers)
+      residency = expert_id_to_slot_device_ +
+                  static_cast<std::size_t>(target_index) * c.num_experts;
+    RouterTopK(lookahead_router_, c.num_experts + 1, lookahead_ids_,
+               lookahead_weights_, rows, c.num_experts, c.num_experts_used,
+               stream_, residency, options_.cache_router_bonus,
+               options_.cache_router_bonus_core);
+    if (!Check(hipGetLastError(), "lookahead router", error_msg) ||
+        !CaptureExpertIds(lookahead_ids_, id_count, error_msg)) {
+      restore_scratch();
+      return false;
+    }
+    LookaheadPrediction prediction;
+    prediction.layer = target_index;
+    prediction.max_slots = std::min<std::size_t>(
+        16, expert_cache_->slots_for_layer(target_index) / 3);
+    prediction.expert_ids.assign(expert_ids_host_, expert_ids_host_ + id_count);
+    predictions->push_back(std::move(prediction));
+    AppendShadowPrediction(target_index, predictions, distance == 1);
+  }
+  if (wrap_target < c.num_layers)
+    AppendShadowPrediction(wrap_target, predictions, true);
+  restore_scratch();
+  return true;
+}
+
+void Executor::SubmitLookaheadPrefetch(
+    std::span<const LookaheadPrediction> predictions, bool prefill) const {
+  if (expert_cache_ == nullptr)
+    return;
+  for (const auto& prediction : predictions) {
+    std::string prefetch_error;
+    if (!expert_cache_->Prefetch(prediction.layer, prediction.expert_ids,
+                                 prediction.max_slots, &prefetch_error, prefill,
+                                 true)) {
+      expert_cache_->FinishPrefetch(prediction.layer);
+    }
+  }
+}
+
+bool Executor::WriteRouteTrace(std::uint32_t layer, bool prefill,
+                               std::uint32_t rows, std::uint32_t experts_used,
+                               std::span<const std::int32_t> expert_ids,
+                               std::span<const std::uint32_t> windows,
+                               std::span<const RouteTracePass> passes,
+                               std::span<const std::int32_t> desk_experts,
+                               std::span<const std::int32_t> resident_experts,
+                               std::string* error_msg) const {
+  if (!route_trace_.is_open() && !route_trace_binary_.is_open())
+    return true;
+  if (experts_used == 0 ||
+      static_cast<std::size_t>(rows) >
+          std::numeric_limits<std::size_t>::max() / experts_used ||
+      expert_ids.size() != static_cast<std::size_t>(rows) * experts_used) {
+    AssignError(error_msg, "expert route trace record has invalid dimensions");
+    return false;
+  }
+  std::uint64_t window_rows = 0;
+  for (const std::uint32_t count : windows)
+    window_rows += count;
+  if (window_rows != rows) {
+    AssignError(error_msg, "expert route trace window sizes do not match rows");
+    return false;
+  }
+
+  const std::lock_guard<std::mutex> lock(route_trace_mutex_);
+  if (route_trace_.is_open()) {
+    route_trace_ << "{\"layer\":" << layer << ",\"phase\":\""
+                 << (prefill ? "prefill" : "decode") << "\",\"rows\":" << rows
+                 << ",\"used\":" << experts_used << ",\"windows\":[";
+    for (std::size_t i = 0; i < windows.size(); ++i) {
+      if (i != 0)
+        route_trace_ << ',';
+      route_trace_ << windows[i];
+    }
+    route_trace_ << "],\"ids\":[";
+    for (std::size_t i = 0; i < expert_ids.size(); ++i) {
+      if (i != 0)
+        route_trace_ << ',';
+      route_trace_ << expert_ids[i];
+    }
+    route_trace_ << "],\"passes\":[";
+    for (std::size_t i = 0; i < passes.size(); ++i) {
+      if (i != 0)
+        route_trace_ << ',';
+      route_trace_ << "{\"first\":" << passes[i].first_row
+                   << ",\"rows\":" << passes[i].rows << ",\"ids\":[";
+      for (std::size_t j = 0; j < passes[i].experts.size(); ++j) {
+        if (j != 0)
+          route_trace_ << ',';
+        route_trace_ << passes[i].experts[j];
+      }
+      route_trace_ << "]}";
+    }
+    route_trace_ << "],\"desk\":[";
+    for (std::size_t i = 0; i < desk_experts.size(); ++i) {
+      if (i != 0)
+        route_trace_ << ',';
+      route_trace_ << desk_experts[i];
+    }
+    route_trace_ << "],\"resident\":[";
+    for (std::size_t i = 0; i < resident_experts.size(); ++i) {
+      if (i != 0)
+        route_trace_ << ',';
+      route_trace_ << resident_experts[i];
+    }
+    route_trace_ << "]}\n";
+    route_trace_.flush();
+    if (!route_trace_) {
+      AssignError(error_msg, "failed while writing expert route trace");
+      return false;
+    }
+  }
+
+  if (route_trace_binary_.is_open()) {
+    const auto write_pod = [&](const auto& value) {
+      route_trace_binary_.write(reinterpret_cast<const char*>(&value),
+                                sizeof(value));
+    };
+    std::uint64_t payload_bytes =
+        static_cast<std::uint64_t>(windows.size()) * 4 +
+        static_cast<std::uint64_t>(expert_ids.size()) * 4 +
+        static_cast<std::uint64_t>(desk_experts.size()) * 4 +
+        static_cast<std::uint64_t>(resident_experts.size()) * 4;
+    for (const auto& pass : passes)
+      payload_bytes += 16 + static_cast<std::uint64_t>(pass.experts.size()) * 4;
+    const std::uint32_t record_seq = route_record_seq_++;
+    const std::uint32_t forward_seq = route_forward_seq_;
+    const std::uint16_t record_kind = passes.empty() ? 0 : 1;
+    const std::uint16_t layer16 = static_cast<std::uint16_t>(layer);
+    const std::uint32_t phase = prefill ? 1 : 0;
+    const std::uint32_t slots =
+        expert_cache_ != nullptr ? expert_cache_->slots_for_layer(layer) : 0;
+    const std::uint32_t reserved = 0;
+    write_pod(record_seq);
+    write_pod(forward_seq);
+    write_pod(record_kind);
+    write_pod(layer16);
+    write_pod(phase);
+    write_pod(rows);
+    write_pod(experts_used);
+    write_pod(slots);
+    write_pod(static_cast<std::uint32_t>(windows.size()));
+    write_pod(static_cast<std::uint32_t>(expert_ids.size()));
+    write_pod(static_cast<std::uint32_t>(passes.size()));
+    write_pod(static_cast<std::uint32_t>(desk_experts.size()));
+    write_pod(static_cast<std::uint32_t>(resident_experts.size()));
+    write_pod(static_cast<std::uint32_t>(payload_bytes));
+    write_pod(reserved);
+    for (const std::uint32_t count : windows)
+      write_pod(count);
+    for (const std::int32_t expert : expert_ids)
+      write_pod(expert);
+    for (const auto& pass : passes) {
+      write_pod(pass.first_row);
+      write_pod(pass.rows);
+      write_pod(static_cast<std::uint32_t>(pass.experts.size()));
+      write_pod(reserved);
+      for (const std::int32_t expert : pass.experts)
+        write_pod(expert);
+    }
+    for (const std::int32_t expert : desk_experts)
+      write_pod(expert);
+    for (const std::int32_t expert : resident_experts)
+      write_pod(expert);
+    route_trace_binary_.flush();
+    if (!route_trace_binary_) {
+      AssignError(error_msg, "failed while writing binary routing trace");
+      return false;
+    }
+  }
+  return true;
+}
+
+bool Executor::StreamedMoeRows(const DeviceLayer& layer, const float* x,
+                               float* out, std::uint32_t rows,
+                               std::string* error_msg,
+                               std::uint32_t compute_group_rows,
+                               std::span<const LookaheadPrediction> lookahead,
+                               bool defer_epilogue) const {
+  if (expert_cache_ == nullptr) {
+    AssignError(error_msg, "streamed experts have no enabled cache");
+    return false;
+  }
+  // Keep the current layer's in-flight prefetch alive so Resolve can promote
+  // and wait on it. Retire it only after the layer's demand resolves (and
+  // before this path submits its own L+2 prediction), or on early errors.
+  struct PrefetchRetirement {
+    gufo::storage::ExpertCacheManager* cache;
+    std::uint32_t layer;
+    bool retired{false};
+
+    ~PrefetchRetirement() { Retire(); }
+
+    void Retire() noexcept {
+      if (!retired && cache != nullptr) {
+        cache->FinishPrefetch(layer);
+        retired = true;
+      }
+    }
+  } prefetch_retirement{expert_cache_.get(), layer.layer_index};
+  const auto& c = config();
+  const std::uint32_t used = c.num_experts_used;
+  std::uint32_t available_slots =
+      expert_cache_->demand_slots_available(layer.layer_index);
+  if (available_slots < used) {
+    // A tiny budget may leave too few slots once prefetch pins are counted.
+    // Fall back to the old ordering rather than failing the layer.
+    prefetch_retirement.Retire();
+    available_slots = expert_cache_->demand_slots_available(layer.layer_index);
+  }
+  const std::uint32_t default_group_rows = available_slots / std::max(used, 1u);
+  const std::uint32_t rows_per_compute_group =
+      compute_group_rows == 0 ? default_group_rows : compute_group_rows;
+  if (rows_per_compute_group == 0) {
+    AssignError(error_msg, "expert cache cannot hold one routed token");
+    return false;
+  }
+  const std::size_t id_count = static_cast<std::size_t>(rows) * used;
+  const bool capture_shadow_raw =
+      shadow_raw_ids_enabled_ && !prefill_phase &&
+      options_.cache_router_bonus != 0.0F &&
+      expert_id_to_slot_device_ != nullptr &&
+      layer.layer_index >= options_.cache_router_bonus_skip_layers;
+  const std::size_t capture_count =
+      capture_shadow_raw ? (2 * id_count) : id_count;
+  if (used == 0 || id_count > expert_ids_capacity_ ||
+      !CaptureExpertIds(s_.ids, capture_count, error_msg)) {
+    if (error_msg != nullptr && error_msg->empty())
+      AssignError(error_msg,
+                  "router ID window exceeds pinned staging capacity");
+    return false;
+  }
+  if (capture_shadow_raw) {
+    if (shadow_probe_enabled_)
+      RecordShadowProbe(layer.layer_index, rows, used);
+    if (options_.shadow_prefetch_streak > 0)
+      RecordShadowCandidates(layer.layer_index, rows, used);
+  }
+
+  const Scratch base = s_;
+  DeviceLayer resident_layer = Layer(layer.layer_index);
+  resident_layer.experts_streamed = false;
+  if (pass_tokens_base_ != nullptr && tokens_host_ != nullptr) {
+    const auto token_offset =
+        static_cast<std::size_t>(base.tokens - pass_tokens_base_);
+    expert_cache_->RecordTokenRouting(
+        layer.layer_index,
+        std::span<const std::int32_t>(tokens_host_ + token_offset, rows),
+        std::span<const std::int32_t>(expert_ids_host_, id_count));
+  }
+  if (prefill_phase && rows > 64 &&
+      DeskRoomHasSlotHeadroom(expert_cache_->slots_for_layer(layer.layer_index),
+                              used)) {
+    return StreamedMoeRowsDeskRoom(layer, x, out, rows, rows_per_compute_group,
+                                   error_msg, lookahead);
+  }
+
+  std::vector<std::uint32_t> route_windows;
+  for (std::uint32_t first = 0; first < rows;) {
+    const std::uint32_t available =
+        expert_cache_->demand_slots_available(layer.layer_index);
+    if (available < used) {
+      AssignError(error_msg, "expert cache cannot hold one routed token");
+      UseScratch(base);
+      return false;
+    }
+
+    // Grow by the original compute group (eight rows for MoeBatch, or the
+    // cache-bounded group for ForwardBody). Stop before the first group whose
+    // actual unique routed-expert union would consume a protected lookahead
+    // slot. This lets wide prefill windows batch more experts than the
+    // conservative slots/used estimate without changing arithmetic groups.
+    std::vector<std::uint8_t> seen(c.num_experts, 0);
+    std::size_t unique = 0;
+    std::uint32_t fitting_rows = 0;
+    while (first + fitting_rows < rows) {
+      const std::uint32_t group_rows = std::min<std::uint32_t>(
+          rows_per_compute_group, rows - first - fitting_rows);
+      bool fits = true;
+      for (std::uint32_t row = 0; row < group_rows && fits; ++row) {
+        const std::size_t id_base =
+            (static_cast<std::size_t>(first + fitting_rows + row)) * used;
+        for (std::uint32_t route = 0; route < used; ++route) {
+          const auto expert = expert_ids_host_[id_base + route];
+          if (expert < 0 ||
+              static_cast<std::uint32_t>(expert) >= c.num_experts) {
+            AssignError(error_msg, "router selected an out-of-range expert ID");
+            UseScratch(base);
+            return false;
+          }
+          if (!seen[static_cast<std::uint32_t>(expert)]) {
+            seen[static_cast<std::uint32_t>(expert)] = 1;
+            if (++unique > available) {
+              fits = false;
+              break;
+            }
+          }
+        }
+      }
+      if (!fits)
+        break;
+      fitting_rows += group_rows;
+    }
+
+    // Very small budgets may not fit a complete eight-row union. Fall back to
+    // the old conservative bound in that case; each row chunk is still
+    // resolved once and the existing short-batch arithmetic is retained.
+    const std::uint32_t fallback_rows =
+        std::min(available / used, rows - first);
+    const std::uint32_t bounded_fallback =
+        fallback_rows >= rows_per_compute_group
+            ? fallback_rows / rows_per_compute_group * rows_per_compute_group
+            : fallback_rows;
+    const std::uint32_t rows_per_window =
+        fitting_rows != 0 ? fitting_rows : bounded_fallback;
+    route_windows.push_back(rows_per_window);
+    const std::size_t window_ids =
+        static_cast<std::size_t>(rows_per_window) * used;
+    const std::size_t future_id_count =
+        static_cast<std::size_t>(rows - first - rows_per_window) * used;
+    const auto* window_experts =
+        expert_ids_host_ + static_cast<std::size_t>(first) * used;
+    const auto* future_experts = window_experts + window_ids;
+    auto* window_slots =
+        expert_slot_ids_host_ + static_cast<std::size_t>(first) * used;
+    gufo::storage::ExpertCacheManager::ExpertResolveTelemetry demand_telemetry;
+    const bool track_demand = verify_telemetry_rows_ != 0 && !prefill_phase &&
+                              first + rows_per_window <= verify_telemetry_rows_;
+    if (track_demand) {
+      demand_telemetry.rows = rows_per_window;
+      demand_telemetry.row_cold_experts =
+          std::span(verify_row_cold_experts_).subspan(first, rows_per_window);
+      demand_telemetry.row_cold_bytes =
+          std::span(verify_row_cold_bytes_).subspan(first, rows_per_window);
+      demand_telemetry.row_late_join_nanoseconds =
+          std::span(verify_row_late_join_ns_).subspan(first, rows_per_window);
+      demand_telemetry.row_demand_read_nanoseconds =
+          std::span(verify_row_demand_read_ns_).subspan(first, rows_per_window);
+    }
+    // The same cache layer may have a previous window (prefill) or a previous
+    // forward (decode) whose demand pins are waiting on a completion event.
+    // Retire it before Resolve, which requires an empty pin set.
+    if (!RetireLayerRelease(layer.layer_index, true, error_msg)) {
+      UseScratch(base);
+      return false;
+    }
+    if (!expert_cache_->Resolve(
+            layer.layer_index,
+            std::span<const std::int32_t>(window_experts, window_ids),
+            std::span<std::int32_t>(window_slots, window_ids), error_msg,
+            std::span<const std::int32_t>(future_experts, future_id_count),
+            nullptr, true, prefill_phase, true, rows_per_window, true,
+            track_demand ? &demand_telemetry : nullptr)) {
+      UseScratch(base);
+      return false;
+    }
+    // A failure between Resolve and the completion event must not strand the
+    // window's demand pins.
+    struct WindowPinGuard {
+      const Executor* executor;
+      std::uint32_t layer;
+      bool armed{true};
+      ~WindowPinGuard() {
+        if (!armed || executor->expert_cache_ == nullptr)
+          return;
+        (void)hipStreamSynchronize(executor->stream_);
+        executor->expert_cache_->Release(layer);
+      }
+    } window_pins{this, layer.layer_index};
+
+    bool ok = true;
+    for (std::uint32_t offset = 0; offset < rows_per_window;) {
+      const auto absolute_row = first + offset;
+      const auto group_remainder = absolute_row % rows_per_compute_group;
+      const auto rows_to_group_end =
+          group_remainder == 0 ? rows_per_compute_group
+                               : rows_per_compute_group - group_remainder;
+      const std::uint32_t count =
+          std::min({rows_per_compute_group, rows_to_group_end,
+                    rows_per_window - offset});
+      const std::size_t chunk_id_count = static_cast<std::size_t>(count) * used;
+      UseScratch(RowScratch(base, first + offset));
+      ok = Check(hipMemcpyAsync(
+                     s_.ids,
+                     window_slots + static_cast<std::size_t>(offset) * used,
+                     chunk_id_count * sizeof(std::int32_t),
+                     hipMemcpyHostToDevice, stream_),
+                 "expert slot IDs upload", error_msg) &&
+           MoeExperts(
+               resident_layer,
+               x + static_cast<std::size_t>(first + offset) * c.hidden_size,
+               out + static_cast<std::size_t>(first + offset) * c.hidden_size,
+               count, error_msg, true, true);
+      if (!ok)
+        break;
+      offset += count;
+    }
+    UseScratch(base);
+    if (first + rows_per_window == rows) {
+      prefetch_retirement.Retire();
+      SubmitLookaheadPrefetch(lookahead, prefill_phase);
+    }
+
+    // Defer the pin release until the GEMV completion event is observed.
+    // The stream-ordered slot upload above stays alive because every later
+    // streamed layer captures its router IDs before reusing the host staging
+    // buffer, and multi-window prefill retires the previous window before its
+    // next Resolve.
+    if (!RecordLayerRelease(layer.layer_index, error_msg))
+      return false;
+    window_pins.armed = false;
+    if (!ok)
+      return false;
+    first += rows_per_window;
+  }
+  UseScratch(base);
+  MoeEpilogueRows(out, rows, WmmaExperts(resident_layer, rows), defer_epilogue);
+  if (!WriteRouteTrace(
+          layer.layer_index, prefill_phase, rows, used,
+          std::span<const std::int32_t>(expert_ids_host_, id_count),
+          route_windows, {}, {}, {}, error_msg)) {
+    UseScratch(base);
+    return false;
+  }
+  return true;
+}
+
+bool Executor::StreamedMoeRowsDeskRoom(
+    const DeviceLayer& layer, const float* x, float* out, std::uint32_t rows,
+    std::uint32_t compute_group_rows, std::string* error_msg,
+    std::span<const LookaheadPrediction> lookahead) const {
+  const Config& c = config();
+  const std::uint32_t used = c.num_experts_used;
+  const std::uint32_t slots = expert_cache_->slots_for_layer(layer.layer_index);
+  DeviceLayer resident_layer = Layer(layer.layer_index);
+  resident_layer.experts_streamed = false;
+  if (used == 0 || !DeskRoomHasSlotHeadroom(slots, used) || rows <= 64 ||
+      expert_ids_host_ == nullptr || expert_slot_ids_host_ == nullptr ||
+      expert_id_to_slot_host_ == nullptr) {
+    moe_pending_ = false;
+    AssignError(error_msg, "Desk/Room execution has invalid dimensions");
+    return false;
+  }
+  assert(slots >= 2 * used + 1);
+  const Scratch base = s_;
+  const std::uint32_t group_rows =
+      std::max<std::uint32_t>(1, compute_group_rows);
+  const std::size_t groups = (rows + group_rows - 1) / group_rows;
+  std::vector<std::uint8_t> seen(c.num_experts, 0);
+  std::vector<std::uint32_t> frequencies(c.num_experts, 0);
+  std::uint64_t unique_sum = 0;
+  std::uint32_t max_unique = 0;
+  for (std::uint32_t first = 0; first < rows; first += group_rows) {
+    std::fill(seen.begin(), seen.end(), 0);
+    const std::uint32_t count = std::min(group_rows, rows - first);
+    std::uint32_t unique = 0;
+    for (std::uint32_t row = 0; row < count; ++row) {
+      for (std::uint32_t route = 0; route < used; ++route) {
+        const auto expert =
+            expert_ids_host_[static_cast<std::size_t>(first + row) * used +
+                             route];
+        if (expert < 0 || static_cast<std::uint32_t>(expert) >= c.num_experts) {
+          UseScratch(base);
+          AssignError(error_msg, "router selected an out-of-range expert ID");
+          return false;
+        }
+        auto& frequency = frequencies[static_cast<std::uint32_t>(expert)];
+        if (frequency != std::numeric_limits<std::uint32_t>::max())
+          ++frequency;
+        if (!seen[static_cast<std::uint32_t>(expert)]) {
+          seen[static_cast<std::uint32_t>(expert)] = 1;
+          ++unique;
+        }
+      }
+    }
+    unique_sum += unique;
+    max_unique = std::max(max_unique, unique);
+  }
+
+  const double mean_unique = static_cast<double>(unique_sum) / groups;
+  const auto estimated_room =
+      static_cast<std::uint32_t>(std::ceil(std::max<double>(
+          used, mean_unique - static_cast<double>(max_unique) * 0.5)));
+  const std::uint32_t room_target =
+      std::clamp(std::max(estimated_room, (slots + 1) / 2), used, slots - 1);
+  const std::uint32_t desk_capacity = slots - room_target;
+  std::vector<std::pair<std::uint32_t, std::int32_t>> ranked;
+  ranked.reserve(c.num_experts);
+  for (std::uint32_t expert = 0; expert < c.num_experts; ++expert) {
+    if (frequencies[expert] != 0)
+      ranked.emplace_back(frequencies[expert],
+                          static_cast<std::int32_t>(expert));
+  }
+  std::sort(ranked.begin(), ranked.end(),
+            [](const auto& left, const auto& right) {
+              return left.first != right.first ? left.first > right.first
+                                               : left.second < right.second;
+            });
+  std::vector<std::int32_t> resident_experts;
+  std::vector<std::int32_t> room_group;
+  std::vector<std::uint8_t> is_resident(c.num_experts, 0);
+  resident_experts.reserve(std::min<std::size_t>(ranked.size(), slots));
+  room_group.reserve(ranked.size());
+  for (const auto& [frequency, expert] : ranked) {
+    (void)frequency;
+    // Desk/Room reads this pinned host map directly. The executor's streamed
+    // path is driven by one scheduler thread, so it cannot race cache updates.
+    if (expert_id_to_slot_host_[static_cast<std::size_t>(layer.layer_index) *
+                                    c.num_experts +
+                                static_cast<std::uint32_t>(expert)] >= 0) {
+      resident_experts.push_back(expert);
+      is_resident[static_cast<std::uint32_t>(expert)] = 1;
+    } else {
+      room_group.push_back(expert);
+    }
+  }
+  const std::size_t desk_keep_count =
+      std::min<std::size_t>(desk_capacity, resident_experts.size());
+  const std::vector<std::int32_t> desk_keep(
+      resident_experts.begin(), resident_experts.begin() + desk_keep_count);
+  const std::vector<std::int32_t> desk_release(
+      resident_experts.begin() + desk_keep_count, resident_experts.end());
+  std::vector<std::int32_t> desk_slots(resident_experts.size());
+  if (!RetireLayerRelease(layer.layer_index, true, error_msg)) {
+    UseScratch(base);
+    return false;
+  }
+  if (!expert_cache_->PinDesk(layer.layer_index, resident_experts, desk_slots,
+                              error_msg, true)) {
+    UseScratch(base);
+    return false;
+  }
+  struct DeskLease {
+    gufo::storage::ExpertCacheManager* manager;
+    std::uint32_t layer;
+    const std::vector<std::int32_t>& experts;
+    ~DeskLease() { manager->ReleaseDesk(layer, experts); }
+  } desk_lease{expert_cache_.get(), layer.layer_index, resident_experts};
+
+  const std::uint32_t room_slots =
+      static_cast<std::uint32_t>(slots - desk_keep_count);
+  if (room_slots < used) {
+    AssignError(error_msg, "Desk/Room leaves too few slots for one token");
+    UseScratch(base);
+    return false;
+  }
+  const auto room_plan = PlanDeskRoomPrefetch(
+      room_slots, static_cast<std::uint32_t>(room_group.size()), used);
+  if (room_plan.compute_slots < used) {
+    AssignError(error_msg,
+                "Desk/Room prefetch leaves too few slots for one token");
+    UseScratch(base);
+    return false;
+  }
+  const std::size_t prefetch_slots = room_plan.prefetch_slots;
+  const std::size_t room_compute_slots = room_plan.compute_slots;
+  std::vector<std::uint8_t> selected(c.num_experts, 0);
+  std::vector<RouteTracePass> route_passes;
+  const std::size_t pair_count = static_cast<std::size_t>(rows) * used;
+  const auto* group_ids = expert_ids_host_;
+  auto* pair_slots = expert_slot_ids_host_;
+  UseScratch(base);
+  const auto run_pass = [&](std::span<const std::int32_t> pass_experts,
+                            std::span<const std::int32_t> pass_routes,
+                            std::span<const std::int32_t> prefetch_routes,
+                            bool final_pass) {
+    if (pass_routes.empty())
+      return true;
+    std::vector<std::int32_t> resolved_slots(pass_routes.size());
+    if (!expert_cache_->Resolve(layer.layer_index, pass_routes, resolved_slots,
+                                error_msg, {}, nullptr, true, true, true, rows,
+                                true)) {
+      std::fill(selected.begin(), selected.end(), 0);
+      expert_cache_->Release(layer.layer_index);
+      return false;
+    }
+    route_passes.push_back(
+        {0, rows,
+         std::vector<std::int32_t>(pass_routes.begin(), pass_routes.end())});
+    for (const auto expert : pass_experts)
+      selected[static_cast<std::uint32_t>(expert)] = 1;
+    // Rows owned by another pass stay -1: RoutedCompact, ExpertCounts and the
+    // MMQ id map all skip a negative slot, so every pair is computed by
+    // exactly one pass and a later pass cannot overwrite an earlier pass's
+    // down rows with another expert's weights.
+    std::fill_n(pair_slots, pair_count, -1);
+    std::size_t route_index = 0;
+    for (std::size_t pair = 0; pair < pair_count; ++pair) {
+      const auto expert = group_ids[pair];
+      if (!selected[static_cast<std::uint32_t>(expert)])
+        continue;
+      if (route_index >= resolved_slots.size()) {
+        AssignError(error_msg, "Desk/Room route ownership is inconsistent");
+        std::fill(selected.begin(), selected.end(), 0);
+        (void)hipStreamSynchronize(stream_);
+        expert_cache_->Release(layer.layer_index);
+        return false;
+      }
+      const auto slot = resolved_slots[route_index++];
+      if (slot < 0 || static_cast<std::uint32_t>(slot) >= slots) {
+        AssignError(error_msg, "Desk/Room resolve returned an invalid slot");
+        std::fill(selected.begin(), selected.end(), 0);
+        (void)hipStreamSynchronize(stream_);
+        expert_cache_->Release(layer.layer_index);
+        return false;
+      }
+      pair_slots[pair] = slot;
+    }
+    std::fill(selected.begin(), selected.end(), 0);
+    if (route_index != resolved_slots.size()) {
+      AssignError(error_msg, "Desk/Room route ownership is inconsistent");
+      expert_cache_->Release(layer.layer_index);
+      return false;
+    }
+    bool ok = Check(hipMemcpyAsync(s_.ids, pair_slots,
+                                   pair_count * sizeof(std::int32_t),
+                                   hipMemcpyHostToDevice, stream_),
+                    "Desk/Room slot IDs upload", error_msg) &&
+              MoeExperts(resident_layer, x, out, rows, error_msg, true, true,
+                         {}, /*partial_routes=*/true);
+    if (ok && prefetch_slots != 0 && !prefetch_routes.empty()) {
+      std::string prefetch_error;
+      if (!expert_cache_->Prefetch(layer.layer_index, prefetch_routes,
+                                   prefetch_slots, &prefetch_error, true,
+                                   false)) {
+        expert_cache_->FinishPrefetch(layer.layer_index);
+      }
+    }
+    if (ok && final_pass)
+      SubmitLookaheadPrefetch(lookahead, true);
+    const hipError_t record = hipEventRecord(expert_ids_ready_, stream_);
+    const bool drained =
+        record == hipSuccess
+            ? hipEventSynchronize(expert_ids_ready_) == hipSuccess
+            : hipStreamSynchronize(stream_) == hipSuccess;
+    expert_cache_->Release(layer.layer_index);
+    if (!ok)
+      return false;
+    if (!drained) {
+      AssignError(error_msg, "waiting for whole-chunk expert pass failed");
+      return false;
+    }
+    return true;
+  };
+
+  std::vector<std::vector<std::int32_t>> room_passes;
+  for (std::size_t room_first = 0; room_first < room_group.size();
+       room_first += room_compute_slots) {
+    const std::size_t room_count = std::min<std::size_t>(
+        room_compute_slots, room_group.size() - room_first);
+    room_passes.emplace_back(
+        room_group.begin() + static_cast<std::ptrdiff_t>(room_first),
+        room_group.begin() +
+            static_cast<std::ptrdiff_t>(room_first + room_count));
+  }
+  std::vector<std::int32_t> room_batch_of(c.num_experts, -1);
+  for (std::size_t batch = 0; batch < room_passes.size(); ++batch) {
+    for (const auto expert : room_passes[batch])
+      room_batch_of[static_cast<std::uint32_t>(expert)] =
+          static_cast<std::int32_t>(batch);
+  }
+  std::vector<std::int32_t> resident_routes;
+  resident_routes.reserve(pair_count);
+  std::vector<std::vector<std::int32_t>> room_routes(room_passes.size());
+  std::vector<std::uint8_t> pair_owners(pair_count, 0);
+  for (std::size_t pair = 0; pair < pair_count; ++pair) {
+    const auto expert = group_ids[pair];
+    const auto expert_index = static_cast<std::uint32_t>(expert);
+    if (is_resident[expert_index]) {
+      resident_routes.push_back(expert);
+    } else {
+      const auto batch = room_batch_of[expert_index];
+      if (batch < 0) {
+        AssignError(error_msg, "routed expert is absent from Desk and Room");
+        UseScratch(base);
+        return false;
+      }
+      room_routes[static_cast<std::size_t>(batch)].push_back(expert);
+    }
+    if (++pair_owners[pair] != 1) {
+      AssignError(error_msg, "routed pair has multiple Desk/Room owners");
+      UseScratch(base);
+      return false;
+    }
+  }
+  std::size_t routed_pairs = resident_routes.size();
+  for (const auto& routes : room_routes)
+    routed_pairs += routes.size();
+  if (routed_pairs != pair_count) {
+    AssignError(error_msg, "Desk/Room does not cover every routed pair");
+    UseScratch(base);
+    return false;
+  }
+
+  if (!resident_experts.empty()) {
+    const std::span<const std::int32_t> prefetch_first_room =
+        room_routes.empty()
+            ? std::span<const std::int32_t>{}
+            : std::span<const std::int32_t>(room_routes.front());
+    if (!run_pass(resident_experts, resident_routes, prefetch_first_room,
+                  room_passes.empty())) {
+      UseScratch(base);
+      return false;
+    }
+  }
+  // The non-kept resident experts have already written all of their routed
+  // down_e rows in Pass 0, so their slots become Room capacity now.
+  expert_cache_->ReleaseDesk(layer.layer_index, desk_release);
+  if (resident_experts.empty() && prefetch_slots != 0 && !room_routes.empty()) {
+    std::string prefetch_error;
+    if (!expert_cache_->Prefetch(layer.layer_index, room_routes.front(),
+                                 prefetch_slots, &prefetch_error, true,
+                                 false)) {
+      expert_cache_->FinishPrefetch(layer.layer_index);
+    }
+  }
+  for (std::size_t room_index = 0; room_index < room_passes.size();
+       ++room_index) {
+    const std::span<const std::int32_t> prefetch_next =
+        room_index + 1 == room_passes.size()
+            ? std::span<const std::int32_t>{}
+            : std::span<const std::int32_t>(room_routes[room_index + 1]);
+    if (!run_pass(room_passes[room_index], room_routes[room_index],
+                  prefetch_next, room_index + 1 == room_passes.size())) {
+      UseScratch(base);
+      return false;
+    }
+  }
+  UseScratch(base);
+  MoeEpilogueRows(out, rows, WmmaExperts(resident_layer, rows));
+  const std::array<std::uint32_t, 1> route_windows{rows};
+  if (!WriteRouteTrace(
+          layer.layer_index, true, rows, used,
+          std::span<const std::int32_t>(expert_ids_host_,
+                                        static_cast<std::size_t>(rows) * used),
+          route_windows, route_passes, desk_keep, resident_experts,
+          error_msg)) {
+    UseScratch(base);
+    return false;
+  }
   return true;
 }
 
@@ -1325,6 +3276,14 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
       (!ClearDraftRows(*s, 0, error_msg) ||
        !AppendDraftRows(*s, 0, model_->draft_specials(), error_msg) ||
        !Check(hipStreamSynchronize(stream_), "draft table init", error_msg))) {
+    return nullptr;
+  }
+  // Streamed experts cannot grow rollback scratch later: every session
+  // reserves its worst-case rollback rows here, before serving.
+  if (options_.streamed_experts && mode == core::SessionMode::kSpeculative &&
+      options_.max_speculative > 1 &&
+      !EnsureRollback(*s, options_.max_speculative - 1, error_msg,
+                      /*reserve_streamed=*/true)) {
     return nullptr;
   }
   return s;
@@ -1418,9 +3377,15 @@ bool Executor::DraftLogits(const Session& session, const float* x,
 }
 
 bool Executor::EnsureRollback(Session& session, std::uint32_t depth,
-                              std::string* error_msg) const {
+                              std::string* error_msg,
+                              bool reserve_streamed) const {
   if (depth <= session.rollback_depth_)
     return true;
+  if (options_.streamed_experts && !reserve_streamed) {
+    AssignError(error_msg,
+                "session rollback depth exceeds its load-time reservation");
+    return false;
+  }
   if (depth >= options_.max_speculative ||
       depth > std::size(session.ple_snapshots_.rows) ||
       session.spec_tokens_ != 0) {
@@ -1729,7 +3694,17 @@ std::size_t Executor::SessionBytes(core::SessionMode mode,
   const auto count = gufo::mem::DemandMapped() ? gufo::mem::StateBytes::kPages
                                                : gufo::mem::StateBytes::kSize;
   return DeclareSessionState(mode, max_context).state.Bytes(count) +
-         RollbackBytes(rollback_depth);
+         RollbackBytes(rollback_depth) + GdnRingBytes();
+}
+
+std::size_t Executor::GdnRingBytes() const noexcept {
+  const auto& c = config();
+  const std::size_t linear =
+      c.num_layers - c.num_layers / c.full_attention_interval;
+  return linear * kGdnChainSlots *
+         GdnRollbackRowFloats(1, c.ssm_num_k_heads, c.ssm_num_v_heads,
+                              c.ssm_head_dim) *
+         sizeof(float);
 }
 
 std::size_t Executor::DeferredScratchBytes() const {
@@ -1761,6 +3736,13 @@ std::size_t Executor::DeferredScratchBytes() const {
              sizeof(float);
   // Committed spare blocks for captures, whether or not they exist yet.
   return bytes + SnapshotAllocator::SpareBytes(mutable_bytes);
+}
+
+std::size_t Executor::ScratchBytes() const noexcept {
+  return qfn_workspace_bytes_ > std::numeric_limits<std::size_t>::max() -
+                                    scratch_allocated_bytes_
+             ? std::numeric_limits<std::size_t>::max()
+             : scratch_allocated_bytes_ + qfn_workspace_bytes_;
 }
 
 const void* Executor::ReadyQ8(const float* x, std::uint32_t n_tokens,

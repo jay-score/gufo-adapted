@@ -55,6 +55,8 @@ struct Dflash2::Impl {
   int mask_id = 0;
   int head_rows = 0;
   void* head2 = nullptr;  // draft-only Q2_K copy of the target head
+  std::size_t scratch_bytes = 0;
+  std::size_t host_pinned_bytes = 0;
 
   struct Layer {
     const float *attn_norm, *ffn_norm, *q_norm, *k_norm, *aconv_base,
@@ -87,7 +89,9 @@ struct Dflash2::Impl {
   template<class T>
   T* Alloc(std::size_t n) {
     void* p = nullptr;
-    Check(hipMalloc(&p, std::max<std::size_t>(1, n) * sizeof(T)), "scratch");
+    const std::size_t bytes = std::max<std::size_t>(1, n) * sizeof(T);
+    Check(hipMalloc(&p, bytes), "scratch");
+    scratch_bytes += bytes;
     allocs.push_back(p);
     return static_cast<T*>(p);
   }
@@ -311,9 +315,11 @@ std::unique_ptr<Dflash2> Dflash2::Open(const std::string& path,
                             d2::kKV);
     D.vraw = D.Alloc<float>(static_cast<std::size_t>(kLayers) * kInjectRows *
                             d2::kKV);
+    D.host_pinned_bytes += 2 * S * sizeof(int);
     Check(hipHostMalloc(reinterpret_cast<void**>(&D.h_in), 2 * S * sizeof(int)),
           "pinned");
     D.h_out_bytes = R * (2 * sizeof(int) + d2::kTopK * 2 * sizeof(int));
+    D.host_pinned_bytes += D.h_out_bytes;
     Check(hipHostMalloc(reinterpret_cast<void**>(&D.h_out), D.h_out_bytes),
           "pinned");
     // The mask row: the target's embedding of the mask token.
@@ -325,6 +331,8 @@ std::unique_ptr<Dflash2> Dflash2::Open(const std::string& path,
       ::gufo::platform::ReleaseMappedPages(region.data, region.size);
     std::unique_ptr<Dflash2> out(new Dflash2(std::move(ip)));
     out->weight_bytes_ = total;
+    out->scratch_bytes_ = D.scratch_bytes;
+    out->host_pinned_bytes_ = D.host_pinned_bytes;
     return out;
   } catch (const std::exception& e) {
     if (error)

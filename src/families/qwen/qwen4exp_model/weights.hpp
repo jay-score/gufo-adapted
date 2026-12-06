@@ -155,6 +155,15 @@ struct ModelWeights {
   /// untouched; only headers are read.
   [[nodiscard]] static std::optional<ModelWeights> Bind(
       const core::GgufReader& reader, std::string* error_msg = nullptr);
+
+  /// Binds just the token embedding and LM-head descriptor. Exposed so a host
+  /// test can pin every accepted dense/I-quant format without loading a model.
+  [[nodiscard]] static std::optional<TensorRef> BindInputEmbedding(
+      const core::GgufReader& reader, const Config& config,
+      std::string* error_msg = nullptr);
+  [[nodiscard]] static std::optional<TensorRef> BindOutputHead(
+      const core::GgufReader& reader, const Config& config,
+      std::string* error_msg = nullptr);
 };
 
 /// The MTP draft block from the `shared-*` sidecar: one attention layer with

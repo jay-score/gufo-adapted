@@ -124,6 +124,17 @@ public:
       std::span<const std::uint32_t> default_skewed_profile,
       std::vector<std::uint32_t>* profile, std::string* error_msg = nullptr);
 
+  /// One token-prior entry considered by eviction (newest has the largest
+  /// `last_used`). Exposed so the deterministic unit test can verify that the
+  /// manager retains the newest partition rather than erasing it.
+  struct TokenPriorEvictionEntry {
+    std::int32_t token{0};
+    std::uint64_t last_used{0};
+  };
+  /// Returns the `target` newest tokens from `entries`.
+  [[nodiscard]] static std::vector<std::int32_t> RetainedTokenPriors(
+      std::span<const TokenPriorEvictionEntry> entries, std::size_t target);
+
   [[nodiscard]] const std::vector<StreamedLayerView>& layer_views()
       const noexcept;
   [[nodiscard]] std::uint32_t slots_per_layer() const noexcept;

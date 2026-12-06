@@ -28,7 +28,7 @@ constexpr std::size_t kPage = 4096;
 constexpr std::size_t kWorkers = 128;
 constexpr std::size_t kReadBatch = 8;
 constexpr std::size_t kBatchJobs = 1024;
-constexpr std::size_t kCacheBytes = 128 * 1024 * 1024;
+constexpr std::size_t kDefaultShelfBytes = std::size_t{128} * 1024 * 1024;
 // An idle SSD leaves its active power state: on a WD SN7100 a 4 KiB direct
 // read took 0.15 ms up to 24 ms after the previous one and 0.95 ms from
 // 33 ms on. A decode step is longer than that, so every token's gather paid
@@ -131,7 +131,8 @@ NgramTable::~NgramTable() {
 
 std::unique_ptr<NgramTable> NgramTable::Open(
     platform::PlatformFile file, std::uint64_t file_offset, std::uint64_t rows,
-    std::uint32_t row_dim, core::GgmlType type, std::string* error_msg) {
+    std::uint32_t row_dim, core::GgmlType type, std::string* error_msg,
+    std::size_t cache_bytes, storage::SsdStats* stats) {
   const bool blocked =
       type == core::GgmlType::kIQ4_NL || type == core::GgmlType::kQ8_0;
   const std::size_t block = blocked ? 32 : 1;
@@ -146,21 +147,23 @@ std::unique_ptr<NgramTable> NgramTable::Open(
     return nullptr;
   }
   return OpenRows(file, file_offset, rows, row_dim,
-                  row_dim / block * block_bytes, type, error_msg);
+                  row_dim / block * block_bytes, type, error_msg, cache_bytes,
+                  stats);
 }
 
 std::unique_ptr<NgramTable> NgramTable::OpenEncoded(
     platform::PlatformFile file, std::uint64_t file_offset, std::uint64_t rows,
     std::uint32_t row_dim, std::size_t row_bytes, NgramRowDecoder decode,
-    std::string* error_msg) {
-  if (!decode || row_dim == 0 || row_bytes == 0 || row_bytes > kCacheBytes) {
+    std::string* error_msg, std::size_t cache_bytes, storage::SsdStats* stats) {
+  if (!decode || row_dim == 0 || row_bytes == 0 ||
+      row_bytes > kDefaultShelfBytes) {
     if (error_msg != nullptr) {
       *error_msg = "unsupported encoded n-gram table";
     }
     return nullptr;
   }
   auto t = OpenRows(file, file_offset, rows, row_dim, row_bytes,
-                    core::GgmlType::kI32, error_msg);
+                    core::GgmlType::kI32, error_msg, cache_bytes, stats);
   if (t != nullptr) {
     t->decode_ = std::move(decode);
   }
@@ -170,12 +173,19 @@ std::unique_ptr<NgramTable> NgramTable::OpenEncoded(
 std::unique_ptr<NgramTable> NgramTable::OpenRows(
     platform::PlatformFile file, std::uint64_t file_offset, std::uint64_t rows,
     std::uint32_t row_dim, std::size_t row_bytes, core::GgmlType type,
-    std::string* error_msg) {
+    std::string* error_msg, std::size_t cache_bytes, storage::SsdStats* stats) {
   std::unique_ptr<NgramTable> t(new NgramTable());
   t->type_ = type;
+  t->stats_ = stats;
   t->row_dim_ = row_dim;
   t->row_bytes_ = row_bytes;
-  t->cache_count_ = std::bit_floor(kCacheBytes / t->row_bytes_);
+  const auto rows_per_shelf = cache_bytes / t->row_bytes_;
+  const auto row_count = static_cast<std::size_t>(rows);
+  t->cache_count_ =
+      cache_bytes == 0 || rows == 0 ? 0
+      : rows_per_shelf >= rows
+          ? std::bit_ceil(row_count)
+          : std::bit_floor(static_cast<std::size_t>(rows_per_shelf));
   t->cache_entries_ = std::make_unique<CacheEntry[]>(t->cache_count_);
   t->cache_rows_.resize(t->cache_count_ * t->row_bytes_);
   t->rows_ = rows;
@@ -202,6 +212,10 @@ std::unique_ptr<NgramTable> NgramTable::OpenRows(
     t->warmer_ = std::thread([raw = t.get()] { raw->KeepWarm(); });
   }
   return t;
+}
+
+std::size_t NgramTable::CacheBytes() const noexcept {
+  return cache_rows_.size() + cache_count_ * sizeof(CacheEntry);
 }
 
 void NgramTable::DecodeRow(const std::uint8_t* src, float* dst,
@@ -256,8 +270,12 @@ bool NgramTable::ReadOne(std::uint32_t row, float* dst,
   if (ReadCached(row, dst)) {
     if (owner != nullptr)
       owner->cache_hits_.fetch_add(1, std::memory_order_relaxed);
+    if (stats_ != nullptr)
+      stats_->RecordPleLookup(true, read_prefill_);
     return true;
   }
+  if (stats_ != nullptr)
+    stats_->RecordPleLookup(false, read_prefill_);
   const std::uint64_t offset = base_offset_ + row * row_bytes_;
   const std::uint64_t begin = direct_ ? offset & ~(kPage - 1) : offset;
   const std::uint64_t end =
@@ -296,6 +314,8 @@ bool NgramTable::ReadOne(std::uint32_t row, float* dst,
   }
   if (owner != nullptr)
     owner->disk_reads_.fetch_add(1, std::memory_order_relaxed);
+  if (stats_ != nullptr)
+    stats_->RecordPleStorageBytes(got, read_prefill_);
   // Cache only a complete row, still in its original quantized format.
   // A busy slot is skipped; readers never wait for another row's I/O.
   if (entry != nullptr &&
@@ -392,7 +412,8 @@ void NgramTable::ReserveGather(std::size_t rows) {
 
 bool NgramTable::StartRead(std::span<const std::uint32_t> rows,
                            std::span<float> out,
-                           std::span<const NgramGatherOwner> owners) {
+                           std::span<const NgramGatherOwner> owners,
+                           bool prefill) {
   std::lock_guard<std::mutex> lock(mutex_);
   std::size_t owned = 0;
   for (const auto& owner : owners)
@@ -408,6 +429,7 @@ bool NgramTable::StartRead(std::span<const std::uint32_t> rows,
     if (owner.counters != nullptr)
       owner.counters->rows_.fetch_add(owner.rows, std::memory_order_relaxed);
   }
+  read_prefill_ = prefill;
   // A node-based map allocates on every gather. Those allocations can wait
   // behind background cache page registration before any GPU work is queued.
   // Keep a flat table at most half full and clear only this gather's size;
@@ -457,6 +479,8 @@ bool NgramTable::StartRead(std::span<const std::uint32_t> rows,
         return false;
       if (job.owner != nullptr)
         job.owner->cache_hits_.fetch_add(1, std::memory_order_relaxed);
+      if (stats_ != nullptr)
+        stats_->RecordPleLookup(true, read_prefill_);
       return true;
     });
   }
@@ -464,6 +488,8 @@ bool NgramTable::StartRead(std::span<const std::uint32_t> rows,
   pending_ = jobs_.size();
   failed_ = false;
   active_ = true;
+  if (pending_ != 0)
+    read_started_ = std::chrono::steady_clock::now();
   if (direct_ && rows.size() < kBatchJobs) {
     warm_until_ = std::chrono::steady_clock::now() + kWarmWindow;
     if (!warm_armed_) {
@@ -488,6 +514,12 @@ bool NgramTable::WaitRead() {
     return false;
   }
   done_.wait(lock, [&] { return pending_ == 0; });
+  const auto read_elapsed = std::chrono::steady_clock::now() - read_started_;
+  if (stats_ != nullptr && !jobs_.empty()) {
+    stats_->RecordPleStorageElapsed(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(read_elapsed),
+        read_prefill_);
+  }
   if (!failed_) {
     for (const Copy& copy : copies_) {
       std::copy_n(copy.src, row_dim_, copy.dst);

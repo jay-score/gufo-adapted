@@ -89,6 +89,10 @@ public:
     std::size_t max_scratch_bytes{4 * 1024 * 1024};
     std::size_t max_inflight_reads{32};
     std::shared_ptr<SsdScratchPool> scratch_pool;
+    /// Test-only fault injection: throw after this many jobs of one wave were
+    /// published to workers (0 disables). Used to check that already-published
+    /// work drains before the batch future carries the exception.
+    std::size_t fail_after_published_jobs{0};
   };
 
   using BatchId = std::uint64_t;

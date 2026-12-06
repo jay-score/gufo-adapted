@@ -9,6 +9,11 @@ int qwen4exp_mmq_init(int device);
 // Frees the scratch arena of a stream about to be destroyed (waits for its queued work).
 void qwen4exp_mmq_release_stream(hipStream_t stream);
 
+// Reserve/freeze the quantized tier's scratch before serving.
+int qwen4exp_mmq_reserve_scratch(size_t bytes, int freeze);
+int qwen4exp_mmq_reserve_scratch_for_stream(hipStream_t stream, size_t bytes,
+                                            int freeze);
+
 void qwen4exp_mmq_set_routed_max_expert_rows(int rows);
 
 void qwen4exp_mmq_set_routed_tile_cols(int cols);
@@ -103,6 +108,20 @@ int qwen4exp_mmq_q5_1_moe_raw(
     hipStream_t stream);
 
 int qwen4exp_mmq_q5_K_moe_raw(
+    const void * W, const float * X_f32, const int32_t * ids, float * out,
+    int M, int K, int n_tokens, int n_experts, int n_expert_used,
+    hipStream_t stream);
+
+// IQ experts (IQ3_S/IQ4_XS gate/up and IQ4_NL down).
+int qwen4exp_mmq_iq3_s_moe_raw(
+    const void * W, const float * X_f32, const int32_t * ids, float * out,
+    int M, int K, int n_tokens, int n_experts, int n_expert_used,
+    hipStream_t stream);
+int qwen4exp_mmq_iq4_xs_moe_raw(
+    const void * W, const float * X_f32, const int32_t * ids, float * out,
+    int M, int K, int n_tokens, int n_experts, int n_expert_used,
+    hipStream_t stream);
+int qwen4exp_mmq_iq4_nl_moe_raw(
     const void * W, const float * X_f32, const int32_t * ids, float * out,
     int M, int K, int n_tokens, int n_experts, int n_expert_used,
     hipStream_t stream);

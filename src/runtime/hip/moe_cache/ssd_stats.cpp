@@ -228,11 +228,6 @@ SsdPhaseStatsSnapshot SsdStats::PhaseSnapshot(bool prefill) const noexcept {
   };
 }
 
-void SsdStats::RecordSessionWrite(std::uint64_t bytes) noexcept {
-  if (enabled_.load(std::memory_order_relaxed))
-    session_bytes_written_.fetch_add(bytes, std::memory_order_relaxed);
-}
-
 void SsdStats::RecordVerifyTailWaste(std::uint64_t cold_misses,
                                      std::uint64_t bytes,
                                      std::uint64_t stall_nanoseconds) noexcept {

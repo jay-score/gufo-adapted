@@ -11,12 +11,15 @@
 #include <cstring>
 #include <fstream>
 #include <future>
+#include <gufo/ext/json.hpp>
 #include <iostream>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <set>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include "src/runtime/hip/moe_cache/ssd_batch_reader.hpp"
@@ -563,6 +566,24 @@ std::vector<std::uint32_t> ExpertCacheManager::ScaleSlotProfile(
   return scaled;
 }
 
+std::vector<std::int32_t> ExpertCacheManager::RetainedTokenPriors(
+    std::span<const TokenPriorEvictionEntry> entries, std::size_t target) {
+  std::vector<std::int32_t> retained;
+  if (target == 0 || entries.empty())
+    return retained;
+  target = std::min(target, entries.size());
+  std::vector<std::size_t> order(entries.size());
+  std::iota(order.begin(), order.end(), std::size_t{0});
+  std::nth_element(order.begin(), order.begin() + (order.size() - target),
+                   order.end(), [&](std::size_t a, std::size_t b) {
+                     return entries[a].last_used < entries[b].last_used;
+                   });
+  retained.reserve(target);
+  for (auto it = order.end() - target; it != order.end(); ++it)
+    retained.push_back(entries[*it].token);
+  return retained;
+}
+
 bool ExpertCacheManager::ResolveSlotProfile(
     std::string_view name, std::size_t layers,
     std::span<const std::uint32_t> default_skewed_profile,
@@ -593,27 +614,31 @@ bool ExpertCacheManager::ResolveSlotProfile(
   }
   const std::string text((std::istreambuf_iterator<char>(input)),
                          std::istreambuf_iterator<char>());
-  const auto key = text.find("\"slots\"");
-  const auto begin = text.find('[', key == std::string::npos ? 0 : key);
-  const auto end = text.find(']', begin == std::string::npos ? 0 : begin);
-  if (begin == std::string::npos || end == std::string::npos) {
+  gufo::json::Value document;
+  try {
+    document = gufo::json::parse(text);
+  } catch (const std::exception& error) {
+    SetError(error_msg,
+             "cannot parse cache slot profile " + path + ": " + error.what());
+    return false;
+  }
+  const auto* slots = document.find("slots");
+  if (slots == nullptr || !slots->is_array()) {
     SetError(error_msg, "cache slot profile has no slots array: " + path);
     return false;
   }
-  std::size_t cursor = begin + 1;
-  while (cursor < end) {
-    while (cursor < end &&
-           !std::isdigit(static_cast<unsigned char>(text[cursor])))
-      ++cursor;
-    if (cursor >= end)
-      break;
-    std::uint32_t value = 0;
-    while (cursor < end &&
-           std::isdigit(static_cast<unsigned char>(text[cursor]))) {
-      value = value * 10 + static_cast<std::uint32_t>(text[cursor] - '0');
-      ++cursor;
+  for (const auto& item : slots->items()) {
+    if (!item.is_number() || !std::isfinite(item.as_double()) ||
+        item.as_double() < 0.0 ||
+        item.as_double() != std::floor(item.as_double()) ||
+        item.as_double() >
+            static_cast<double>(std::numeric_limits<std::uint32_t>::max())) {
+      SetError(
+          error_msg,
+          "cache slot profile slots must be non-negative integers: " + path);
+      return false;
     }
-    profile->push_back(value);
+    profile->push_back(static_cast<std::uint32_t>(item.as_double()));
   }
   if (profile->size() != layers) {
     SetError(error_msg, "cache slot profile must list exactly " +
@@ -1322,20 +1347,16 @@ void ExpertCacheManager::RecordTokenRouting(
       }
     }
     if (cache.token_priors.size() > kPriorCap) {
-      std::vector<decltype(cache.token_priors.begin())> entries;
+      std::vector<ExpertCacheManager::TokenPriorEvictionEntry> entries;
       entries.reserve(cache.token_priors.size());
-      for (auto it = cache.token_priors.begin(); it != cache.token_priors.end();
-           ++it) {
-        entries.push_back(it);
+      for (const auto& [token, prior] : cache.token_priors)
+        entries.push_back({token, prior.last_used});
+      const auto keep = RetainedTokenPriors(entries, kPriorTarget);
+      std::unordered_set<std::int32_t> retained(keep.begin(), keep.end());
+      for (const auto& entry : entries) {
+        if (!retained.contains(entry.token))
+          cache.token_priors.erase(entry.token);
       }
-      const auto first_erase =
-          entries.begin() + (entries.size() - kPriorTarget);
-      std::nth_element(entries.begin(), first_erase, entries.end(),
-                       [](const auto& a, const auto& b) {
-                         return a->second.last_used < b->second.last_used;
-                       });
-      for (auto it = first_erase; it != entries.end(); ++it)
-        cache.token_priors.erase(*it);
     }
   }
 }

@@ -30,6 +30,7 @@
 #include "src/runtime/model/prompt_too_long.hpp"
 #include "src/runtime/sched/policy.hpp"
 #include "src/serving/text/generation_metrics.hpp"
+#include "src/serving/text/step_result.hpp"
 #include "src/serving/text/stop_sequences.hpp"
 
 namespace gufo::server {
@@ -2025,11 +2026,7 @@ struct TextGenerationScheduler::Impl {
           request->token_limit - request->result.tokens.size() +
           (request->preview_token.has_value() ? 1 : 0);
       const auto step = request->runner_request.DecodeStep(remaining);
-      request->result.draft_rounds += step.draft_rounds;
-      request->result.draft_tokens += step.draft_tokens;
-      request->result.draft_accepted_tokens += step.draft_accepted_tokens;
-      request->result.lookup_tokens += step.lookup_tokens;
-      request->result.lookup_accepted_tokens += step.lookup_accepted_tokens;
+      AccumulateDecodeStep(request->result, step);
 
       CheckPreviewResult(request, step);
       for (const auto& selection : step.selections) {
@@ -2340,12 +2337,7 @@ struct TextGenerationScheduler::Impl {
                 : (runner_pool->capacity() == 1 ? "serial-c1"
                                                 : "serial-fallback");
       }
-      item.request->result.draft_rounds += step.draft_rounds;
-      item.request->result.draft_tokens += step.draft_tokens;
-      item.request->result.draft_accepted_tokens += step.draft_accepted_tokens;
-      item.request->result.lookup_tokens += step.lookup_tokens;
-      item.request->result.lookup_accepted_tokens +=
-          step.lookup_accepted_tokens;
+      AccumulateDecodeStep(item.request->result, step);
 
       bool published = true;
       try {
