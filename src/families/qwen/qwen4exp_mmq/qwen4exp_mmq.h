@@ -13,6 +13,7 @@ void qwen4exp_mmq_release_stream(hipStream_t stream);
 int qwen4exp_mmq_reserve_scratch(size_t bytes, int freeze);
 int qwen4exp_mmq_reserve_scratch_for_stream(hipStream_t stream, size_t bytes,
                                             int freeze);
+size_t qwen4exp_mmq_scratch_committed_bytes_for_stream(hipStream_t stream);
 
 void qwen4exp_mmq_set_routed_max_expert_rows(int rows);
 

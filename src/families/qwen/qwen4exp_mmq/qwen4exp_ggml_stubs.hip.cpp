@@ -166,6 +166,12 @@ struct qwen4exp_stack_pool : public ggml_hip_pool {
         return true;
     }
 
+    size_t committed_bytes() const override {
+        size_t total = 0;
+        for (const block &b : blocks) total += b.capacity;
+        return total;
+    }
+
     void freeze() override { frozen = true; }
 
     void add_block(size_t bytes) {

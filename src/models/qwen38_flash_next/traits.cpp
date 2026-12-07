@@ -2,6 +2,8 @@
 
 #include <string_view>
 
+#include "src/models/qwen38_flash_next/slot_profile.hpp"
+
 namespace gufo::models::qwen38_flash_next {
 namespace {
 
@@ -83,6 +85,14 @@ public:
   [[nodiscard]] const qwen4exp::MtpCostTable& mtp_costs()
       const noexcept override {
     return kMtpCosts;
+  }
+  [[nodiscard]] std::span<const std::uint32_t> skewed_slot_profile()
+      const noexcept override {
+    return kSkewedSlotProfile;
+  }
+  [[nodiscard]] std::span<const storage::SlotMarginalCurve>
+  slot_marginal_curves() const noexcept override {
+    return kSlotMarginalCurves;
   }
 };
 

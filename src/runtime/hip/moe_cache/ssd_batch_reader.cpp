@@ -230,6 +230,23 @@ std::size_t SsdScratchPool::EstimateBufferBytes(
   return AlignUp(max_aligned_read_bytes + kAlignment);
 }
 
+namespace {
+std::size_t& NextSubmissionFaultForTest() {
+  static thread_local std::size_t jobs = 0;
+  return jobs;
+}
+}  // namespace
+
+void SsdBatchReader::SetNextSubmissionFaultForTest(std::size_t jobs) {
+  NextSubmissionFaultForTest() = jobs;
+}
+
+std::size_t SsdBatchReader::TakeNextSubmissionFaultForTest() {
+  const std::size_t jobs = NextSubmissionFaultForTest();
+  NextSubmissionFaultForTest() = 0;
+  return jobs;
+}
+
 struct SsdBatchReader::Impl {
   struct BatchJob {
     SsdBatchReader::BatchId id{0};
@@ -250,7 +267,8 @@ struct SsdBatchReader::Impl {
       throw std::invalid_argument("SSD reader scratch size is invalid");
     }
     max_inflight_reads = options.max_inflight_reads;
-    fail_after_published_jobs = options.fail_after_published_jobs;
+    fail_after_published_jobs =
+        SsdBatchReader::TakeNextSubmissionFaultForTest();
     scratch_pool = std::move(options.scratch_pool);
     scratch_capacity = scratch_pool != nullptr
                            ? scratch_pool->buffer_bytes()
@@ -491,12 +509,14 @@ struct SsdBatchReader::Impl {
       try {
         result.success = ReadBatchInline(result.requests, &result.error,
                                          &result.bytes_read, job->priority);
+      } catch (const std::exception& error) {
+        // ReadBatchPosix drains published workers before rethrowing, so the
+        // caller keeps its non-throwing result contract.
+        result.error = error.what();
+        result.success = false;
       } catch (...) {
-        // Published workers drain in ReadBatchPosix before this point, so the
-        // future may carry the exception without leaving work behind.
-        job->completion.set_exception(std::current_exception());
-        batch_ready.notify_one();
-        continue;
+        result.error = "SSD batch reader failed with an unknown exception";
+        result.success = false;
       }
       result.elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
           std::chrono::steady_clock::now() - start);
@@ -714,8 +734,10 @@ struct SsdBatchReader::Impl {
             // whose own queue is empty, leaving this job unclaimed forever.
             work_ready.notify_all();
             if (fail_after_published_jobs != 0 &&
-                published == fail_after_published_jobs)
+                published == fail_after_published_jobs) {
+              fail_after_published_jobs = 0;
               throw std::runtime_error("injected SSD submission failure");
+            }
           } catch (...) {
             if (!submitted && scratch_pool != nullptr &&
                 lease != std::numeric_limits<std::size_t>::max())

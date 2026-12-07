@@ -36,7 +36,7 @@
 #include "src/families/qwen/qwen4exp_engine/rocm/dflash2_kernels.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
-#include "src/families/qwen/qwen4exp_engine/rocm/streamed_moe_policy.hpp"
+#include "src/families/qwen/qwen4exp_engine/rocm/routed_stream_policy.hpp"
 #include "src/families/qwen/qwen4exp_mmq/qwen4exp_mmq.h"
 
 namespace gufo::models::qwen4exp::rocm {

@@ -919,12 +919,7 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
   const Scratch base = s_;
   if (!DenseBatch(l.router, x, base.router, rows, error))
     return false;
-  const std::int32_t* residency = nullptr;
-  if (options_.cache_router_bonus != 0.0F &&
-      expert_id_to_slot_device_ != nullptr &&
-      l.layer_index >= options_.cache_router_bonus_skip_layers)
-    residency = expert_id_to_slot_device_ +
-                static_cast<std::size_t>(l.layer_index) * c.num_experts;
+  const std::int32_t* residency = ResidencyMap(l);
   std::int32_t* raw_ids_device =
       (shadow_raw_ids_enabled_ && residency != nullptr &&
        static_cast<std::size_t>(rows) * c.num_experts_used <=

@@ -15,6 +15,16 @@
 #include <string>
 #include <vector>
 
+#include "src/runtime/hip/moe_cache/ssd_batch_reader.hpp"
+
+namespace gufo::storage {
+struct SsdBatchReaderTestAccess {
+  static void FaultNextReader(std::size_t jobs) {
+    SsdBatchReader::SetNextSubmissionFaultForTest(jobs);
+  }
+};
+}  // namespace gufo::storage
+
 namespace {
 
 constexpr std::uint32_t kExperts = 4;
@@ -459,6 +469,37 @@ void Run() {
           oversized_profile) != nullptr) {
     throw std::runtime_error(
         "non-uniform slot profile was accepted above the budget");
+  }
+
+  // A reader submission fault must roll back reservations and pins so a
+  // subsequent demand resolve can reuse the same layer cleanly.
+  {
+    std::array<std::int32_t, kExperts> fault_indirection{};
+    fault_indirection.fill(-1);
+    auto fault_manager = gufo::storage::ExpertCacheManager::Create(
+        std::span<const StreamedLayerSpec>(&layer, 1), two_slot_budget,
+        kExpertsUsed, kExperts, fault_indirection, &error);
+    if (!fault_manager)
+      throw std::runtime_error("fault cache creation failed: " + error);
+    gufo::storage::SsdBatchReaderTestAccess::FaultNextReader(1);
+    const std::array<std::int32_t, kExpertsUsed> fault_ids{2, 3};
+    std::array<std::int32_t, kExpertsUsed> fault_slots{};
+    if (fault_manager->Resolve(0, fault_ids, fault_slots, &error) ||
+        error.find("injected") == std::string::npos) {
+      throw std::runtime_error(
+          "reader submission fault did not fail demand resolve: " + error);
+    }
+    error.clear();
+    if (!fault_manager->Resolve(0, fault_ids, fault_slots, &error))
+      throw std::runtime_error(
+          "resolve after reader submission fault did not recover: " + error);
+    for (std::size_t i = 0; i < fault_ids.size(); ++i) {
+      if (fault_indirection[static_cast<std::size_t>(fault_ids[i])] !=
+          fault_slots[i])
+        throw std::runtime_error(
+            "fault recovery left an invalid expert indirection");
+    }
+    fault_manager->Release(0);
   }
 
   std::cout

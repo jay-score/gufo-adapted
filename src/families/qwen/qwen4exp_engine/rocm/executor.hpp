@@ -1004,6 +1004,10 @@ private:
            std::uint32_t n_tokens, std::string* error_msg,
            bool last_only = false,
            const float* lookahead_residual = nullptr) const;
+  /// The trunk residency table row this layer may use for router hints, or
+  /// null when the layer is not an eligible streamed trunk layer.
+  [[nodiscard]] const std::int32_t* ResidencyMap(
+      const DeviceLayer& layer) const noexcept;
   /// The GGUF MoeFfn: shared expert (overlapped when routing.overlap),
   /// routed experts and epilogue.
   bool DefaultMoeFfn(const DeviceLayer& l,

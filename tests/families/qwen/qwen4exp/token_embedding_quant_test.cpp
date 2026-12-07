@@ -1,11 +1,23 @@
 #include <cstdint>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "src/families/qwen/qwen4exp_model/weights.hpp"
 #include "tests/fixtures/gguf_builder.hpp"
+
+namespace gufo::models::qwen4exp::detail {
+struct ModelWeightsTestAccess {
+  static std::optional<TensorRef> Bind(const core::GgufReader& reader,
+                                       std::string_view name,
+                                       const Config& config, bool required,
+                                       std::string* error) {
+    return ModelWeights::BindDense(reader, name, config, required, error);
+  }
+};
+}  // namespace gufo::models::qwen4exp::detail
 
 namespace {
 
@@ -34,14 +46,15 @@ void CheckFormat(GgmlType type) {
   config.hidden_size = static_cast<std::uint32_t>(kHidden);
   config.vocab_size = static_cast<std::uint32_t>(kVocab);
   const auto embedding =
-      gufo::models::qwen4exp::ModelWeights::BindInputEmbedding(*reader, config,
-                                                               &error);
+      gufo::models::qwen4exp::detail::ModelWeightsTestAccess::Bind(
+          *reader, "token_embd.weight", config, true, &error);
   Require(embedding.has_value(), "IQ token_embd.weight was rejected");
   Require(embedding->type == type, "token embedding format changed");
   Require(embedding->cols == kHidden && embedding->rows == kVocab,
           "token embedding shape changed");
-  const auto output = gufo::models::qwen4exp::ModelWeights::BindOutputHead(
-      *reader, config, &error);
+  const auto output =
+      gufo::models::qwen4exp::detail::ModelWeightsTestAccess::Bind(
+          *reader, "output.weight", config, true, &error);
   Require(output.has_value(), "IQ output.weight was rejected");
   Require(output->type == type, "LM head format changed");
 }
@@ -65,8 +78,8 @@ int main() {
     gufo::models::qwen4exp::Config config;
     config.hidden_size = 2560;
     config.vocab_size = 8;
-    Require(!gufo::models::qwen4exp::ModelWeights::BindInputEmbedding(
-                 *reader, config, &error)
+    Require(!gufo::models::qwen4exp::detail::ModelWeightsTestAccess::Bind(
+                 *reader, "token_embd.weight", config, true, &error)
                  .has_value(),
             "unsupported token embedding format was accepted");
     std::cout << "token_embedding_quant_test: IQ3_S/IQ4_XS/IQ4_NL token "

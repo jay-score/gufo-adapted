@@ -41,6 +41,21 @@ void CheckRejected(const char* name, gufo::ext::OptionValue value) {
           "parser accepted an invalid option");
 }
 
+void CheckTypedValidation() {
+  std::string error;
+  qfn::ModelOptions options;
+  Require(qfn::ValidateModelOptions(options, &error),
+          "default typed options were rejected");
+  options.mtp_model_path = "mtp.gguf";
+  options.dflash_model_path = "dflash.gguf";
+  Require(!qfn::ValidateModelOptions(options, &error),
+          "typed MTP + DFlash2 options were accepted");
+  options = {};
+  options.reserved_sessions = 0;
+  Require(!qfn::ValidateModelOptions(options, &error),
+          "zero reserved sessions were accepted");
+}
+
 void CheckAccepted() {
   gufo::ext::ParsedOptions options;
   options.emplace("--memory-budget-gb", 36.0);
@@ -74,6 +89,7 @@ void CheckAccepted() {
 
 int main() {
   try {
+    CheckTypedValidation();
     CheckAccepted();
     CheckRejected("--memory-budget-gb", -1.0);
     CheckRejected("--memory-budget-gb",

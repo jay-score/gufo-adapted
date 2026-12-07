@@ -57,7 +57,6 @@ struct SsdStatsSnapshot {
   std::uint64_t ple_bytes_read{0};
   std::uint64_t ssd_read_nanoseconds{0};
   std::uint64_t ple_read_nanoseconds{0};
-  std::uint64_t session_bytes_written{0};
   std::uint64_t elapsed_nanoseconds{0};
   /// Decode-phase expert demand skew, indexed by transformer layer.
   std::size_t decode_layer_count{0};
@@ -168,7 +167,6 @@ private:
   std::atomic<std::uint64_t> ple_bytes_read_{0};
   std::atomic<std::uint64_t> ssd_read_nanoseconds_{0};
   std::atomic<std::uint64_t> ple_read_nanoseconds_{0};
-  std::atomic<std::uint64_t> session_bytes_written_{0};
   std::atomic<std::uint64_t> wasted_tail_cold_misses_{0};
   std::atomic<std::uint64_t> wasted_tail_bytes_read_{0};
   std::atomic<std::uint64_t> wasted_tail_stall_nanoseconds_{0};

@@ -27,6 +27,14 @@ bool ValidateModelOptions(const ModelOptions& options, std::string* error_msg) {
     AssignError(error_msg, "draft token limit must be positive");
     return false;
   }
+  if (!options.mtp_model_path.empty() && !options.dflash_model_path.empty()) {
+    AssignError(error_msg, "MTP and DFlash2 drafters are exclusive");
+    return false;
+  }
+  if (options.reserved_sessions == 0) {
+    AssignError(error_msg, "reserved session count must be positive");
+    return false;
+  }
   if ((!options.mtp_model_path.empty() || !options.dflash_model_path.empty()) &&
       options.max_draft_tokens > kMaxMtpDraftTokens) {
     AssignError(error_msg, std::string(options.traits->display_name()) +
@@ -156,11 +164,6 @@ std::optional<ModelOptions> ParseModelOptions(
       !uint_option("--shadow-prefetch-max-rank", 31,
                    &options.shadow_prefetch_max_rank)) {
     return std::nullopt;
-  }
-  if (const auto* value =
-          ext::FindOption<bool>(parsed, "--shadow-prefetch-accepted-only");
-      value != nullptr) {
-    options.shadow_accepted_only = *value;
   }
   if (const auto* value =
           ext::FindOption<double>(parsed, "--mtp-verify-acceptance-floor");

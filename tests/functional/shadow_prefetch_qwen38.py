@@ -182,6 +182,18 @@ def main():
                 output / "bonus-request.json")
             if not payload["choices"][0]["message"].get("reasoning_content"):
                 failures.append("bonus run produced no reasoning tokens")
+            report["bonus_cancelled_request"] = abort_stream(
+                port, output / "bonus.log")
+            recovery, _ = post(port, {
+                "model": "shadow-prefetch", "temperature": 0, "seed": 731,
+                "max_tokens": min(args.max_tokens, 32), "logprobs": False,
+                "cache_prompt": False, "cache_persist": False,
+                "messages": [{"role": "user", "content": PROMPTS[1]}]},
+                output / "bonus-recovery.json")
+            if not (recovery["choices"][0]["message"].get("content") or
+                    recovery["choices"][0]["message"].get("reasoning_content")):
+                failures.append(
+                    "bonus run did not recover after cancellation")
         report["bonus_exit_code"] = process.returncode
         if process.returncode != 0:
             failures.append(

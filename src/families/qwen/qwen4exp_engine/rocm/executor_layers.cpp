@@ -1428,6 +1428,17 @@ bool Executor::DefaultAttention(
   return !project_output || Dense(l.attn_out, s_.ctx, out, n_tokens, error_msg);
 }
 
+const std::int32_t* Executor::ResidencyMap(
+    const DeviceLayer& layer) const noexcept {
+  if (options_.cache_router_bonus == 0.0F || !layer.experts_streamed ||
+      expert_id_to_slot_device_ == nullptr ||
+      static_cast<std::size_t>(layer.layer_index) >= model_->layers().size() ||
+      layer.layer_index < options_.cache_router_bonus_skip_layers)
+    return nullptr;
+  return expert_id_to_slot_device_ +
+         static_cast<std::size_t>(layer.layer_index) * config().num_experts;
+}
+
 bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
                    std::uint32_t n_tokens, std::string* error_msg,
                    bool last_only, const float* lookahead_residual) const {
@@ -1435,16 +1446,10 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
   const std::uint32_t used = c.num_experts_used;
   // Router logits and the shared-expert gate come out of one GEMM.
   // A decode pass projects and selects in one launch (see RouterFusedKernel).
-  const std::int32_t* residency = nullptr;
   // The residency map covers the trunk's streamed layers. The MTP drafter is
   // resident and its layer index is one past that map; a bonus there both
   // misreads the table and is unnecessary.
-  if (options_.cache_router_bonus != 0.0F && l.experts_streamed &&
-      expert_id_to_slot_device_ != nullptr &&
-      static_cast<std::size_t>(l.layer_index) < model_->layers().size() &&
-      l.layer_index >= options_.cache_router_bonus_skip_layers)
-    residency = expert_id_to_slot_device_ +
-                static_cast<std::size_t>(l.layer_index) * c.num_experts;
+  const std::int32_t* residency = ResidencyMap(l);
   std::int32_t* raw_ids_device =
       (shadow_raw_ids_enabled_ && !prefill_phase && residency != nullptr &&
        static_cast<std::size_t>(n_tokens) * used <= expert_ids_capacity_)

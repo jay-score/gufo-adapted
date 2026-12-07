@@ -21,9 +21,9 @@ inline constexpr std::array<std::uint32_t, 48> kSkewedSlotProfile = {
 /// Measured decode cold-miss curves for the 48 streamed layers, used by the
 /// storage layer's marginal slot allocator. Each row holds three
 /// (slots, rate_milli_percent) points from the same router/bias/MTP
-/// configuration at three expert-cache budgets. The model's internal guide
-/// (docs/internal/models/qwen3.8-flash-next/README.md) records the
-/// measurements and their 34/44/47 GiB memory anchors.
+/// configuration at the 34, 44 and 47 GiB expert-cache budgets retained in
+/// the model's internal guide (docs/internal/models/qwen3.8-flash-next/
+/// README.md). The daily-driver 53.5 GiB profile is a separate example.
 ///
 /// `rate_milli_percent` is cold misses per expert request in 0.001 % units.
 /// The allocator interpolates within a row, extrapolates with the nearest

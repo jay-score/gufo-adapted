@@ -35,8 +35,11 @@ add_library(gufo_qwen_qwen4exp_engine STATIC EXCLUDE_FROM_ALL
   rocm/blaslt.cpp
   rocm/device_model.cpp
   rocm/executor.cpp
+  rocm/executor_expert_cache.cpp
   rocm/executor_layers.cpp
   rocm/executor_passes.cpp
+  rocm/executor_shadow.cpp
+  rocm/executor_streaming.cpp
   rocm/stages.cpp
   runner.cpp
   weight_source.cpp

@@ -305,23 +305,14 @@ std::size_t TensorRef::RowBytes() const noexcept {
   return static_cast<std::size_t>(cols / f.block) * f.bytes;
 }
 
-std::optional<TensorRef> ModelWeights::BindInputEmbedding(
-    const core::GgufReader& reader, const Config& config,
-    std::string* error_msg) {
+std::optional<TensorRef> ModelWeights::BindDense(const core::GgufReader& reader,
+                                                 std::string_view name,
+                                                 const Config& config,
+                                                 bool required,
+                                                 std::string* error_msg) {
   Binder b{reader, error_msg};
-  TensorRef tensor = b.Get("token_embd.weight", config.hidden_size,
-                           config.vocab_size, 1, kDenseFormats);
-  if (!b.ok)
-    return std::nullopt;
-  return tensor;
-}
-
-std::optional<TensorRef> ModelWeights::BindOutputHead(
-    const core::GgufReader& reader, const Config& config,
-    std::string* error_msg) {
-  Binder b{reader, error_msg};
-  TensorRef tensor = b.Get("output.weight", config.hidden_size,
-                           config.vocab_size, 1, kDenseFormats, false);
+  TensorRef tensor = b.Get(std::string(name), config.hidden_size,
+                           config.vocab_size, 1, kDenseFormats, required);
   if (!b.ok)
     return std::nullopt;
   return tensor;
@@ -348,10 +339,15 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
     }
     w.config.vocab_size = static_cast<std::uint32_t>(info->dimensions[1]);
   }
-  w.token_embd =
-      b.Get("token_embd.weight", c.hidden_size, c.vocab_size, 1, dense);
-  w.output =
-      b.Get("output.weight", c.hidden_size, c.vocab_size, 1, dense, false);
+  const auto token_embd =
+      BindDense(reader, "token_embd.weight", c, true, error_msg);
+  if (!token_embd)
+    return std::nullopt;
+  w.token_embd = *token_embd;
+  const auto output = BindDense(reader, "output.weight", c, false, error_msg);
+  if (!output)
+    return std::nullopt;
+  w.output = *output;
   if (w.output.empty()) {
     w.output = w.token_embd;
   }

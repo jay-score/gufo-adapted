@@ -238,9 +238,14 @@ residency bonus suppressed and that recur across N verification rows; 0
 disables it. `--shadow-prefetch-max-rank N` limits it to the first N unbiased
 router ranks, 1 by default. Prefetch needs both a memory budget and speculation.
 
+The marginal slot curves were measured at 34, 44 and 47 GiB expert-cache
+budgets; 53.5 GiB remains the daily-driver example above.
+
 `--ssd-stats` prints expert-cache hits, prefetch timeliness, hard stalls and
-PLE shelf hits when the command ends. Greedy decoding gives identical output
-with prefetch off or on.
+PLE shelf hits when the command ends. With the residency bonus off, greedy
+decoding gives identical output with prefetch off or on. With a nonzero bonus,
+routing depends on cache residency by design, so the functional test keeps an
+exact-parity control at bonus 0 and a separate active-shadow run at bonus 0.75.
 
 The streak evidence is committed only for the verified prefix: a rejected
 speculative tail row never advances the persistent streak or cooldown state.

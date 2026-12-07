@@ -208,7 +208,7 @@ std::shared_ptr<models::qwen4exp::Model> LoadQwen4expModel(
   auto parsed_options = ParseModelOptions(
       opt.provider_options,
       {.ple_shelf_bytes = kDefaultPleShelfBytes,
-       .prompt_lookup = false,
+       .prompt_lookup = true,
        .reserve_vision_session_bytes =
            !opt.image_paths.empty() || !opt.vision_model_path.empty(),
        .dflash = opt.speculative_backend == "dflash2"},

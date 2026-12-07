@@ -102,6 +102,14 @@ extern "C" int qwen4exp_mmq_reserve_scratch(size_t bytes, int freeze) {
     return qwen4exp_mmq_reserve_scratch_for_stream(nullptr, bytes, freeze);
 }
 
+extern "C" size_t qwen4exp_mmq_scratch_committed_bytes_for_stream(
+    hipStream_t stream) {
+    const int device = ggml_hip_get_device();
+    ggml_backend_hip_context * ctx = get_ctx_for_device(device);
+    if (!ctx) return 0;
+    return qwen4exp_pool_for_stream(ctx->device, stream).committed_bytes();
+}
+
 template <ggml_type type>
 int qwen4exp_mmq_dense_impl(
         const char  * tag,

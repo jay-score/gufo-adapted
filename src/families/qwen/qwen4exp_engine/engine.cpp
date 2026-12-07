@@ -30,7 +30,6 @@
 #include "src/families/qwen/qwen4exp_model/ngram.hpp"
 #include "src/families/qwen/qwen4exp_model/rope_scaling.hpp"
 #include "src/families/qwen/qwen4exp_model/weights.hpp"
-#include "src/models/qwen38_flash_next/slot_profile.hpp"
 #include "src/runtime/mem/ledger.hpp"
 
 namespace gufo::models::qwen4exp {
@@ -297,13 +296,13 @@ std::shared_ptr<Model> Model::Load(
   exec.shadow_prefetch_max_rank = options.shadow_prefetch_max_rank;
   exec.shadow_accepted_only = options.shadow_accepted_only;
   exec.dump_routing_path = options.dump_routing_path;
-  if (!options.cache_slot_profile.empty() &&
+  if (options.memory_budget_gb > 0.0 && !options.cache_slot_profile.empty() &&
       options.cache_slot_profile != "uniform") {
     std::string profile_error;
     if (!storage::ExpertCacheManager::ResolveSlotProfile(
             options.cache_slot_profile, m->device_->layers().size(),
-            models::qwen38_flash_next::kSkewedSlotProfile,
-            &exec.cache_slot_profile, &profile_error)) {
+            options.traits->skewed_slot_profile(), &exec.cache_slot_profile,
+            &profile_error)) {
       AssignError(error_msg, profile_error);
       return nullptr;
     }
@@ -427,8 +426,7 @@ std::shared_ptr<Model> Model::Load(
             options.cache_prior_bias, *cache_policy, error_msg,
             std::span<const std::uint32_t>(exec.cache_slot_profile),
             options.cache_slot_profile == "skewed",
-            std::span<const storage::SlotMarginalCurve>(
-                models::qwen38_flash_next::kSlotMarginalCurves)))
+            options.traits->slot_marginal_curves()))
       return nullptr;
   }
   if (m->ssd_stats_ != nullptr) {

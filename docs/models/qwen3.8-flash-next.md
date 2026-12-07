@@ -94,7 +94,8 @@ start; DFlash2 adds a fixed 62 MiB per session whatever the context.
 ## Images
 
 Gufo finds `mmproj-BF16.gguf` next to the target; pass `--mmproj PATH` to use
-another location. Images work the same way as for
+another location. Budgeted (`--memory-budget-gb`) serving suppresses automatic
+vision loading unless `--mmproj` is explicit. Images work the same way as for
 [Qwen3.8 27B](qwen3.8-27b.md#images), with every decoding mode.
 
 ## Performance

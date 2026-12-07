@@ -286,8 +286,6 @@ SsdStatsSnapshot SsdStats::Snapshot() const noexcept {
           ssd_read_nanoseconds_.load(std::memory_order_relaxed),
       .ple_read_nanoseconds =
           ple_read_nanoseconds_.load(std::memory_order_relaxed),
-      .session_bytes_written =
-          session_bytes_written_.load(std::memory_order_relaxed),
       .elapsed_nanoseconds = static_cast<std::uint64_t>(elapsed),
       .prefill = PhaseSnapshot(true),
       .decode = PhaseSnapshot(false),
@@ -350,8 +348,6 @@ std::string SsdStats::Format() const {
       << Percent(stats.ple_hits, stats.ple_requests) << '\n'
       << "  ssd_bytes_read:           " << stats.ssd_bytes_read << '\n'
       << "  effective_nvme_gib_s:     " << bandwidth << '\n'
-      << "  total_session_bytes_written: " << stats.session_bytes_written
-      << '\n'
       << "  inference_window_ms:      "
       << static_cast<double>(stats.elapsed_nanoseconds) / 1.0e6 << '\n';
   if (stats.decode_layer_count != 0) {

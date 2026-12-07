@@ -45,15 +45,17 @@ struct Conversion {
   bool drafter{false};
 };
 
-/// Dense formats without a native HIP GEMM route are re-encoded to Q8_0 at
-/// upload. Routed experts retain their source encoding for the native MMQ
-/// kernels, avoiding both the device footprint and quality cost of expansion.
-[[nodiscard]] bool NeedsQ8Conversion(core::GgmlType type) noexcept {
+/// Existing formats keep their exact upstream Q8_0 conversion path.
+[[nodiscard]] bool UsesExactQ8Conversion(core::GgmlType type) noexcept {
   using core::GgmlType;
-  return type == GgmlType::kQ4_K || type == GgmlType::kQ5_K ||
-         type == GgmlType::kQ6_K || type == GgmlType::kQ5_1 ||
-         type == GgmlType::kIQ3_S || type == GgmlType::kIQ4_XS ||
-         type == GgmlType::kIQ4_NL;
+  return type == GgmlType::kIQ4_NL || type == GgmlType::kQ5_K ||
+         type == GgmlType::kQ6_K;
+}
+
+/// Newly enabled I-quants use the generic dequant/requant upload path.
+[[nodiscard]] bool UsesNewQuantConversion(core::GgmlType type) noexcept {
+  using core::GgmlType;
+  return type == GgmlType::kIQ3_S || type == GgmlType::kIQ4_XS;
 }
 
 /// Routed expert formats the native MMQ tier decodes. Anything else (the
@@ -400,7 +402,7 @@ struct Uploader {
     DeviceTensor d;
     if (t.empty() || !ok)
       return d;
-    if (!NeedsQ8Conversion(t.type) || t.cols % 32 != 0 || t.experts != 1 ||
+    if (!UsesNewQuantConversion(t.type) || t.cols % 32 != 0 || t.experts != 1 ||
         t.RowBytes() == 0 || t.format_state != nullptr) {
       Fail("tensor " + std::string(t.name) + " has an unsupported shape");
       return d;
@@ -454,7 +456,11 @@ struct Uploader {
       return {};
     if (t.format_state != nullptr)
       return CopyFormat(t, hint);
-    return NeedsQ8Conversion(t.type) ? CopyConvertedAsQ8_0(t) : Copy(t);
+    if (UsesExactQ8Conversion(t.type))
+      return CopyAsQ8_0(t);
+    if (UsesNewQuantConversion(t.type))
+      return CopyConvertedAsQ8_0(t);
+    return Copy(t);
   }
 
   /// Small convolution and inject matrices run as F32. F16 and BF16 sources
@@ -718,8 +724,11 @@ struct Uploader {
                           DeviceTensor& hidden) {
     if (t.empty() || !ok || RejectFormat(t))
       return;
-    const bool converted = NeedsQ8Conversion(t.type);
-    const auto combined = converted ? CopyConvertedAsQ8_0(t) : Copy(t);
+    const bool exact = UsesExactQ8Conversion(t.type);
+    const bool converted = exact || UsesNewQuantConversion(t.type);
+    const auto combined = exact       ? CopyAsQ8_0(t)
+                          : converted ? CopyConvertedAsQ8_0(t)
+                                      : Copy(t);
     if (!ok || (!Measuring() && !stager.Finish(error))) {
       Fail("MTP projection upload failed");
       return;

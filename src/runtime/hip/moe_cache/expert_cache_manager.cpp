@@ -1702,36 +1702,63 @@ bool ExpertCacheManager::Resolve(
   std::vector<DemandBatch> demand_batches;
   demand_batches.reserve(grouped.size());
   bool demand_submission_ok = true;
-  for (auto& [path, reads] : grouped) {
-    auto reader = impl_->Reader(path, error_msg);
-    if (reader == nullptr) {
-      demand_submission_ok = false;
-      break;
-    }
-    std::vector<SsdReadRequest> requests;
-    requests.reserve(reads.size());
-    for (auto& read : reads)
-      requests.push_back(read.request);
-    demand_batches.push_back({reader->SubmitBatchDemand(std::move(requests))});
-  }
-  bool demand_reads_ok = demand_submission_ok;
+  bool demand_reads_ok = true;
   std::uint64_t total_bytes_read = 0;
-  for (auto& batch : demand_batches) {
-    SsdReadBatchResult result = batch.result.get();
-    total_bytes_read =
-        result.bytes_read >
-                std::numeric_limits<std::uint64_t>::max() - total_bytes_read
-            ? std::numeric_limits<std::uint64_t>::max()
-            : total_bytes_read + result.bytes_read;
-    if (record_stats && impl_->stats != nullptr)
-      impl_->stats->RecordStorageRead(result.bytes_read, result.elapsed,
-                                      prefill, false);
-    if (!result.success) {
-      if (demand_reads_ok)
-        SetError(error_msg, result.error.empty() ? "expert demand read failed"
-                                                 : result.error);
-      demand_reads_ok = false;
+  std::size_t next_batch = 0;
+  try {
+    for (auto& [path, reads] : grouped) {
+      auto reader = impl_->Reader(path, error_msg);
+      if (reader == nullptr) {
+        demand_submission_ok = false;
+        break;
+      }
+      std::vector<SsdReadRequest> requests;
+      requests.reserve(reads.size());
+      for (auto& read : reads)
+        requests.push_back(read.request);
+      demand_batches.push_back(
+          {reader->SubmitBatchDemand(std::move(requests))});
     }
+    demand_reads_ok = demand_submission_ok;
+    for (; next_batch < demand_batches.size(); ++next_batch) {
+      SsdReadBatchResult result = demand_batches[next_batch].result.get();
+      total_bytes_read =
+          result.bytes_read >
+                  std::numeric_limits<std::uint64_t>::max() - total_bytes_read
+              ? std::numeric_limits<std::uint64_t>::max()
+              : total_bytes_read + result.bytes_read;
+      if (record_stats && impl_->stats != nullptr)
+        impl_->stats->RecordStorageRead(result.bytes_read, result.elapsed,
+                                        prefill, false);
+      if (!result.success) {
+        if (demand_reads_ok)
+          SetError(error_msg, result.error.empty() ? "expert demand read failed"
+                                                   : result.error);
+        demand_reads_ok = false;
+      }
+    }
+  } catch (const std::exception& error) {
+    // Drain every submitted shard before releasing this layer's reservations.
+    for (; next_batch < demand_batches.size(); ++next_batch) {
+      try {
+        (void)demand_batches[next_batch].result.get();
+      } catch (...) {
+      }
+    }
+    impl_->Rollback(cache, newly_reserved);
+    SetError(error_msg,
+             std::string("expert demand read failed: ") + error.what());
+    return false;
+  } catch (...) {
+    for (; next_batch < demand_batches.size(); ++next_batch) {
+      try {
+        (void)demand_batches[next_batch].result.get();
+      } catch (...) {
+      }
+    }
+    impl_->Rollback(cache, newly_reserved);
+    SetError(error_msg, "expert demand read failed with an unknown exception");
+    return false;
   }
   if (!demand_reads_ok) {
     if (bytes_read != nullptr)

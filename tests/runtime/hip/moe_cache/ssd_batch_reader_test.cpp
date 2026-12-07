@@ -15,6 +15,14 @@
 #include <string>
 #include <vector>
 
+namespace gufo::storage {
+struct SsdBatchReaderTestAccess {
+  static void FaultNextReader(std::size_t jobs) {
+    SsdBatchReader::SetNextSubmissionFaultForTest(jobs);
+  }
+};
+}  // namespace gufo::storage
+
 namespace {
 
 constexpr std::size_t kExperts = 64;
@@ -283,12 +291,12 @@ void Run() {
   // future carries the exception.
   {
     auto fault_pool = gufo::storage::SsdScratchPool::Create(1, 64 * 1024);
-    gufo::storage::SsdBatchReader fault_reader(
-        resources.file, {.io_threads = 4,
-                         .max_scratch_bytes = 64 * 1024,
-                         .max_inflight_reads = 4,
-                         .scratch_pool = fault_pool,
-                         .fail_after_published_jobs = 1});
+    gufo::storage::SsdBatchReaderTestAccess::FaultNextReader(1);
+    gufo::storage::SsdBatchReader fault_reader(resources.file,
+                                               {.io_threads = 4,
+                                                .max_scratch_bytes = 64 * 1024,
+                                                .max_inflight_reads = 4,
+                                                .scratch_pool = fault_pool});
     std::vector<gufo::storage::SsdReadRequest> fault_requests(4);
     for (std::size_t i = 0; i < fault_requests.size(); ++i) {
       fault_requests[i] = {
@@ -299,16 +307,10 @@ void Run() {
       };
     }
     auto future = fault_reader.SubmitBatchAsync(std::move(fault_requests));
-    bool injected = false;
-    try {
-      (void)future.get();
-    } catch (const std::runtime_error& failure) {
-      injected =
-          std::string(failure.what()).find("injected") != std::string::npos;
-    }
-    if (!injected)
+    const auto failed = future.get();
+    if (failed.success || failed.error.find("injected") == std::string::npos)
       throw std::runtime_error(
-          "submission fault did not reach the batch future");
+          "submission fault did not reach the batch result");
     auto lease_available = std::async(std::launch::async, [&] {
       const auto lease =
           fault_pool->Acquire(gufo::storage::SsdReadPriority::kDemand);

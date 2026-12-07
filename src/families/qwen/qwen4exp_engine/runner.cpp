@@ -293,6 +293,7 @@ public:
           model_->options().cache_router_bonus,
           model_->options().cache_router_bonus_core,
           model_->options().cache_router_bonus_skip_layers,
+          model_->options().cache_prior_bias,
           models::qwen4exp::RopePositionPolicy(model_->config().rope_scaling),
           artifact_scheme, draft_scheme);
     } else {
@@ -300,7 +301,8 @@ public:
           model_.get(), max_context_, use_mtp_, max_draft_tokens_,
           model_->DecodeConcurrency(), model_->options().cache_router_bonus,
           model_->options().cache_router_bonus_core,
-          model_->options().cache_router_bonus_skip_layers);
+          model_->options().cache_router_bonus_skip_layers,
+          model_->options().cache_prior_bias);
     }
   }
 
@@ -701,6 +703,14 @@ public:
     step.draft_tokens = stats_after.drafted - stats_before.drafted;
     step.draft_accepted_tokens = stats_after.accepted - stats_before.accepted;
     step.draft_verified_tokens = stats_after.verified - stats_before.verified;
+    step.prefix_cold_misses =
+        stats_after.prefix_cold_experts - stats_before.prefix_cold_experts;
+    step.tail_cold_misses =
+        stats_after.tail_cold_experts - stats_before.tail_cold_experts;
+    step.prefix_stall_nanoseconds = stats_after.prefix_stall_nanoseconds -
+                                    stats_before.prefix_stall_nanoseconds;
+    step.tail_stall_nanoseconds = stats_after.tail_stall_nanoseconds -
+                                  stats_before.tail_stall_nanoseconds;
     step.lookup_tokens = stats_after.lookup - stats_before.lookup;
     step.lookup_accepted_tokens =
         stats_after.lookup_accepted - stats_before.lookup_accepted;
@@ -792,6 +802,14 @@ public:
       step.draft_tokens = stats.drafted - before[i].drafted;
       step.draft_accepted_tokens = stats.accepted - before[i].accepted;
       step.draft_verified_tokens = stats.verified - before[i].verified;
+      step.prefix_cold_misses =
+          stats.prefix_cold_experts - before[i].prefix_cold_experts;
+      step.tail_cold_misses =
+          stats.tail_cold_experts - before[i].tail_cold_experts;
+      step.prefix_stall_nanoseconds =
+          stats.prefix_stall_nanoseconds - before[i].prefix_stall_nanoseconds;
+      step.tail_stall_nanoseconds =
+          stats.tail_stall_nanoseconds - before[i].tail_stall_nanoseconds;
       // A request whose peers dropped out runs a single-session step,
       // which can use prompt lookup.
       step.lookup_tokens = stats.lookup - before[i].lookup;
