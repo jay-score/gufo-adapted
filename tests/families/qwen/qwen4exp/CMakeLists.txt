@@ -8,18 +8,6 @@
 
 add_custom_target(qwen4exp_tests)
 
-add_executable(qwen4exp_token_embedding_quant_test
-  token_embedding_quant_test.cpp)
-target_include_directories(qwen4exp_token_embedding_quant_test PRIVATE
-  ${PROJECT_SOURCE_DIR})
-target_link_libraries(qwen4exp_token_embedding_quant_test PRIVATE
-  qwen4exp_test_hip gufo_qwen_qwen4exp_reference)
-add_test(NAME qwen4exp.token_embedding_quant
-  COMMAND qwen4exp_token_embedding_quant_test)
-set_tests_properties(qwen4exp.token_embedding_quant PROPERTIES
-  LABELS "qwen4exp;families;qwen;hip;gpu;gfx1151")
-add_dependencies(qwen4exp_tests qwen4exp_token_embedding_quant_test)
-
 add_executable(qwen4exp_runner_options_test runner_options_test.cpp)
 target_include_directories(qwen4exp_runner_options_test PRIVATE ${PROJECT_SOURCE_DIR})
 target_link_libraries(qwen4exp_runner_options_test PRIVATE gufo_qwen_qwen4exp_engine_host)
@@ -113,6 +101,18 @@ target_link_libraries(qwen4exp_test_ops PUBLIC
 add_library(qwen4exp_test_hip INTERFACE)
 target_link_libraries(qwen4exp_test_hip INTERFACE
   gufo_qwen_qwen4exp_engine qwen4exp_test_ops gufo_logging hip::host)
+
+add_executable(qwen4exp_token_embedding_quant_test
+  token_embedding_quant_test.cpp)
+target_include_directories(qwen4exp_token_embedding_quant_test PRIVATE
+  ${PROJECT_SOURCE_DIR})
+target_link_libraries(qwen4exp_token_embedding_quant_test PRIVATE
+  qwen4exp_test_hip gufo_qwen_qwen4exp_reference)
+add_test(NAME qwen4exp.token_embedding_quant
+  COMMAND qwen4exp_token_embedding_quant_test)
+set_tests_properties(qwen4exp.token_embedding_quant PROPERTIES
+  LABELS "qwen4exp;families;qwen;hip;gpu;gfx1151")
+add_dependencies(qwen4exp_tests qwen4exp_token_embedding_quant_test)
 
 add_executable(qwen4exp_mtp_ops_test mtp_ops_test.cpp)
 target_include_directories(qwen4exp_mtp_ops_test PRIVATE ${PROJECT_SOURCE_DIR})

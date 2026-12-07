@@ -114,8 +114,7 @@ void ReferenceLegacyRow(const TensorRef& tensor,
     std::memcpy(o, &half, 2);
     auto* qs = reinterpret_cast<std::int8_t*>(o + 2);
     for (std::size_t j = 0; j < 32; ++j) {
-      const float v = std::nearbyint(x[j] * inverse);
-      qs[j] = static_cast<std::int8_t>(std::clamp(v, -127.0F, 127.0F));
+      qs[j] = static_cast<std::int8_t>(std::lround(x[j] * inverse));
     }
   }
 }
