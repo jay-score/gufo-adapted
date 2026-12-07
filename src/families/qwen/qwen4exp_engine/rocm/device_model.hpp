@@ -214,6 +214,9 @@ public:
 
 private:
   friend struct DeviceModelTestAccess;  // synthetic models in GPU tests
+  /// Test access: runs the production dense upload dispatch on one tensor.
+  static std::optional<DeviceTensor> UploadDenseForTest(const TensorRef& tensor,
+                                                        std::string* error_msg);
   DeviceModel() = default;
   /// Uploads the trunk and the optional MTP block from `shards` (the trunk's
   /// first `trunk_shards`, then the draft block's).

@@ -52,10 +52,12 @@ struct Conversion {
          type == GgmlType::kQ6_K;
 }
 
-/// Newly enabled I-quants use the generic dequant/requant upload path.
-[[nodiscard]] bool UsesNewQuantConversion(core::GgmlType type) noexcept {
+/// Dense formats without an exact legacy conversion use the generic
+/// dequant/requant upload path.
+[[nodiscard]] bool UsesGenericQ8Conversion(core::GgmlType type) noexcept {
   using core::GgmlType;
-  return type == GgmlType::kIQ3_S || type == GgmlType::kIQ4_XS;
+  return type == GgmlType::kQ4_K || type == GgmlType::kQ5_1 ||
+         type == GgmlType::kIQ3_S || type == GgmlType::kIQ4_XS;
 }
 
 /// Routed expert formats the native MMQ tier decodes. Anything else (the
@@ -172,7 +174,7 @@ struct Uploaded {
 /// only measures: it sums the bytes every allocation would request and does
 /// no device work, so the weight placement can be decided from the tensors.
 struct Uploader {
-  hip::WeightUpload& stager;
+  hip::WeightUpload* stager;
   const hip::WeightAllocator* weights;
   std::vector<Conversion>& conversions;
   std::vector<void*>& allocations;
@@ -254,11 +256,11 @@ struct Uploader {
     [[nodiscard]] bool CopyFromRegion(std::uint32_t region,
                                       std::uint64_t offset, std::size_t size,
                                       void* device) override {
-      return up.Measuring() || up.stager.Copy(up.shard_base + region, offset,
-                                              size, device, up.error);
+      return up.Measuring() || up.stager->Copy(up.shard_base + region, offset,
+                                               size, device, up.error);
     }
     [[nodiscard]] bool Finish() override {
-      return up.Measuring() || up.stager.Finish(up.error);
+      return up.Measuring() || up.stager->Finish(up.error);
     }
     void Fail(std::string_view message) override {
       up.Fail(std::string(message));
@@ -276,8 +278,8 @@ struct Uploader {
         *error = "host tensor copy failed";
       return false;
     }
-    return stager.Copy(shard_base + t.shard, t.file_offset, size, device,
-                       error);
+    return stager->Copy(shard_base + t.shard, t.file_offset, size, device,
+                        error);
   }
 
   DeviceTensor CopyFormat(const TensorRef& t, const qx::UploadHint& hint) {
@@ -402,8 +404,8 @@ struct Uploader {
     DeviceTensor d;
     if (t.empty() || !ok)
       return d;
-    if (!UsesNewQuantConversion(t.type) || t.cols % 32 != 0 || t.experts != 1 ||
-        t.RowBytes() == 0 || t.format_state != nullptr) {
+    if (!UsesGenericQ8Conversion(t.type) || t.cols % 32 != 0 ||
+        t.experts != 1 || t.RowBytes() == 0 || t.format_state != nullptr) {
       Fail("tensor " + std::string(t.name) + " has an unsupported shape");
       return d;
     }
@@ -458,7 +460,7 @@ struct Uploader {
       return CopyFormat(t, hint);
     if (UsesExactQ8Conversion(t.type))
       return CopyAsQ8_0(t);
-    if (UsesNewQuantConversion(t.type))
+    if (UsesGenericQ8Conversion(t.type))
       return CopyConvertedAsQ8_0(t);
     return Copy(t);
   }
@@ -725,11 +727,11 @@ struct Uploader {
     if (t.empty() || !ok || RejectFormat(t))
       return;
     const bool exact = UsesExactQ8Conversion(t.type);
-    const bool converted = exact || UsesNewQuantConversion(t.type);
+    const bool converted = exact || UsesGenericQ8Conversion(t.type);
     const auto combined = exact       ? CopyAsQ8_0(t)
                           : converted ? CopyConvertedAsQ8_0(t)
                                       : Copy(t);
-    if (!ok || (!Measuring() && !stager.Finish(error))) {
+    if (!ok || (!Measuring() && !stager->Finish(error))) {
       Fail("MTP projection upload failed");
       return;
     }
@@ -1156,6 +1158,29 @@ void WidenBF16(const std::uint16_t* src, float* dst,
   }
 }
 
+std::optional<DeviceTensor> DeviceModel::UploadDenseForTest(
+    const TensorRef& tensor, std::string* error_msg) {
+  if (tensor.empty())
+    return std::nullopt;
+  std::vector<Conversion> conversions;
+  std::vector<void*> allocations;
+  std::vector<core::GgufMappedRegion> shard_regions;
+  std::size_t bytes = 0;
+  std::size_t backbone = 0;
+  std::size_t draft = 0;
+  std::size_t routed = 0;
+  std::size_t max_half = 1;
+  std::size_t max_q8 = 32;
+  const hip::WeightAllocator weights(tensor.SizeBytes() * 4 + 4096);
+  Uploader uploader{nullptr,       &weights, conversions, allocations,
+                    shard_regions, bytes,    backbone,    draft,
+                    routed,        max_half, max_q8,      error_msg};
+  DeviceTensor uploaded = uploader.CopyDense(tensor);
+  if (!uploader.ok || uploaded.empty())
+    return std::nullopt;
+  return uploaded;
+}
+
 std::unique_ptr<DeviceModel> DeviceModel::Upload(const ModelWeights& w,
                                                  const MtpWeights* mtp,
                                                  qx::WeightSource& source,
@@ -1214,7 +1239,7 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
     std::size_t routed_expert_bytes = 0;
     std::size_t max_half_cols = 1;
     std::size_t max_q8_cols = 32;
-    Uploader measure{*stager,        nullptr,     conversions,
+    Uploader measure{stager.get(),   nullptr,     conversions,
                      allocations,    shards,      bytes,
                      backbone_bytes, draft_bytes, routed_expert_bytes,
                      max_half_cols,  max_q8_cols, error_msg};
@@ -1230,18 +1255,10 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
   }
   const hip::WeightAllocator weights(measured);
   std::vector<Conversion> conversions;
-  Uploader up{*stager,
-              &weights,
-              conversions,
-              m->allocations_,
-              shards,
-              m->bytes_,
-              m->backbone_bytes_,
-              m->draft_bytes_,
-              m->routed_expert_bytes_,
-              m->max_half_cols_,
-              m->max_q8_cols_,
-              error_msg};
+  Uploader up{stager.get(),       &weights,        conversions,
+              m->allocations_,    shards,          m->bytes_,
+              m->backbone_bytes_, m->draft_bytes_, m->routed_expert_bytes_,
+              m->max_half_cols_,  m->max_q8_cols_, error_msg};
   up.measured = measured;
   up.stream_experts = stream_experts;
   up.source = source;

@@ -13,11 +13,11 @@ add_executable(qwen4exp_token_embedding_quant_test
 target_include_directories(qwen4exp_token_embedding_quant_test PRIVATE
   ${PROJECT_SOURCE_DIR})
 target_link_libraries(qwen4exp_token_embedding_quant_test PRIVATE
-  gufo_qwen_qwen4exp_model)
+  qwen4exp_test_hip gufo_qwen_qwen4exp_reference)
 add_test(NAME qwen4exp.token_embedding_quant
   COMMAND qwen4exp_token_embedding_quant_test)
 set_tests_properties(qwen4exp.token_embedding_quant PROPERTIES
-  LABELS "qwen4exp;families;qwen;cpu")
+  LABELS "qwen4exp;families;qwen;hip;gpu;gfx1151")
 add_dependencies(qwen4exp_tests qwen4exp_token_embedding_quant_test)
 
 add_executable(qwen4exp_runner_options_test runner_options_test.cpp)
