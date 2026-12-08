@@ -2,6 +2,8 @@
 
 #include <string_view>
 
+#include "src/models/qwen38_flash_next/slot_profile.hpp"
+
 namespace gufo::models::qwen38_flash_next {
 namespace {
 
@@ -117,6 +119,14 @@ public:
   // DFlash2 drafter (tests/families/qwen/qwen4exp/text_lora_test.cpp).
   [[nodiscard]] qwen4exp::LoraSites TextLoraSites() const noexcept override {
     return {.mixer_out = true, .shared_down = true};
+  }
+  [[nodiscard]] std::span<const std::uint32_t> skewed_slot_profile()
+      const noexcept override {
+    return kSkewedSlotProfile;
+  }
+  [[nodiscard]] std::span<const storage::SlotMarginalCurve>
+  slot_marginal_curves() const noexcept override {
+    return kSlotMarginalCurves;
   }
 };
 

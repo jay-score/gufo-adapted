@@ -13,6 +13,7 @@
 #include <gufo/ext/gguf_reader.hpp>
 #include <gufo/ext/sampling.hpp>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -20,6 +21,7 @@
 #include "src/families/qwen/qwen4exp_model/config.hpp"
 #include "src/families/qwen/qwen4exp_model/weights.hpp"
 #include "src/families/qwen/text/chat_template.hpp"
+#include "src/runtime/hip/moe_cache/cache_policy.hpp"
 
 namespace gufo::tokenization {
 class QwenTokenizer;
@@ -185,6 +187,17 @@ public:
   /// The projections request adapters may target. Default: none; a model
   /// opts in once its routes are qualified with adapters.
   [[nodiscard]] virtual LoraSites TextLoraSites() const noexcept;
+
+  /// Model-owned expert-cache calibration. Empty defaults keep models that do
+  /// not stream experts free of any slot-profile dependency.
+  [[nodiscard]] virtual std::span<const std::uint32_t> skewed_slot_profile()
+      const noexcept {
+    return {};
+  }
+  [[nodiscard]] virtual std::span<const storage::SlotMarginalCurve>
+  slot_marginal_curves() const noexcept {
+    return {};
+  }
 };
 
 }  // namespace gufo::models::qwen4exp

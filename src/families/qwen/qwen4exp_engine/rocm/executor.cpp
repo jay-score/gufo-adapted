@@ -298,6 +298,13 @@ Session::~Session() {
   for (auto& [key, exec] : graphs_) {
     (void)hipGraphExecDestroy(exec);
   }
+  // A streamed-expert session keeps its load-time rollback reservation through
+  // every reset and restore; release it here, after the graphs that may
+  // reference those rows are gone. Non-streamed sessions already freed theirs
+  // in TrimRollback(0), so this loop is empty for them.
+  for (void* allocation : rollback_allocations_) {
+    (void)hipFree(allocation);
+  }
   state_.reset();
 }
 
@@ -528,6 +535,12 @@ void Session::TrimRollback(std::uint32_t depth) noexcept {
       ++it;
     }
   }
+  if (owner_ != nullptr && owner_->options_.streamed_experts) {
+    // Rollback rows are reserved for the session's full speculative width at
+    // CreateSession when experts stream. Trimming invalidates graphs only; it
+    // never releases device memory during a request or reset.
+    return;
+  }
   for (auto row = depth; row < rollback_depth_; ++row) {
     (void)hipFree(rollback_allocations_[row]);
     for (auto& layer : linear_) {
@@ -554,6 +567,8 @@ void Session::Reset(bool reuse_scratch) {
   chain_rows_ = 0;
   gdn_conv_pending_ = 0;
   chain_spec_ = false;
+  // Streamed experts reserve that bound at CreateSession and cannot grow it
+  // later, so TrimRollback keeps it across resets as well.
   if (!reuse_scratch)
     TrimRollback(0);
   snapshot_lineage_.reset();
@@ -588,10 +603,23 @@ void Session::Reset(bool reuse_scratch) {
 }
 
 Executor::~Executor() {
+  if (route_trace_binary_.is_open()) {
+    const std::uint64_t records = route_record_seq_;
+    route_trace_binary_.seekp(24, std::ios::beg);
+    route_trace_binary_.write(reinterpret_cast<const char*>(&records),
+                              sizeof(records));
+    route_trace_binary_.flush();
+  }
   // Readers write pinned staging memory; drain them before freeing it,
   // including when a forward failed before reaching PLE.
   if (ple_pending_ || prefetch_.pending) {
     (void)ngram_->WaitRead();
+  }
+  expert_cache_.reset();
+  DestroyLayerReleaseEvents();
+  if (expert_ids_ready_ != nullptr) {
+    (void)hipEventDestroy(expert_ids_ready_);
+    expert_ids_ready_ = nullptr;
   }
   (void)hipFree(batch_logits_);
   (void)hipFree(hook_park_);
@@ -639,6 +667,16 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   e->model_ = &model;
   e->ngram_ = ngram;
   e->options_ = options;
+  // Diagnostic-only hooks: no production path depends on them, and the
+  // explicit CLI trace options below take precedence.
+  if (const char* env = std::getenv("GUFO_SHADOW_PROBE"))
+    e->shadow_probe_enabled_ = env[0] != '\0' && std::string_view(env) != "0";
+  e->shadow_raw_ids_enabled_ =
+      e->shadow_probe_enabled_ ||
+      (options.streamed_experts && options.shadow_prefetch_streak > 0);
+  if (e->options_.route_trace_path.empty())
+    if (const char* env = std::getenv("GUFO_EXPERT_ROUTE_TRACE"))
+      e->options_.route_trace_path = env;
   e->options_.max_batch = std::max<std::uint32_t>(1, options.max_batch);
   e->narrow_batch_ =
       options.narrow_batch == 0
@@ -684,13 +722,15 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     return nullptr;
   if (e->dflash2()) {
     const std::size_t row = e->DflashFeatureValues() * sizeof(_Float16);
-    if (!Check(hipMalloc(reinterpret_cast<void**>(&e->dflash_small_),
-                         kWideRows * row),
+    const std::size_t small = kWideRows * row;
+    const std::size_t wide =
+        (kMaxPassCheckpoints + 1) * kDflashPrefillRows * row;
+    if (!Check(hipMalloc(reinterpret_cast<void**>(&e->dflash_small_), small),
                "DFlash2 features", error_msg) ||
-        !Check(hipMalloc(reinterpret_cast<void**>(&e->dflash_wide_),
-                         (kMaxPassCheckpoints + 1) * kDflashPrefillRows * row),
+        !Check(hipMalloc(reinterpret_cast<void**>(&e->dflash_wide_), wide),
                "DFlash2 features", error_msg))
       return nullptr;
+    e->scratch_allocated_bytes_ += small + wide;
   }
   if (!Check(hipStreamCreate(&e->stream_), "hipStreamCreate", error_msg)) {
     return nullptr;
@@ -718,6 +758,25 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     return nullptr;
   }
   const Config& c = model.config();
+  if (!e->options_.route_trace_path.empty()) {
+    e->route_trace_.open(e->options_.route_trace_path,
+                         std::ios::out | std::ios::trunc);
+    if (!e->route_trace_) {
+      AssignError(error_msg, "failed to open expert route trace: " +
+                                 e->options_.route_trace_path);
+      return nullptr;
+    }
+  }
+  if (!e->options_.dump_routing_path.empty()) {
+    e->route_trace_binary_.open(
+        e->options_.dump_routing_path,
+        std::ios::out | std::ios::binary | std::ios::trunc);
+    if (!e->route_trace_binary_) {
+      AssignError(error_msg, "failed to open binary routing trace: " +
+                                 e->options_.dump_routing_path);
+      return nullptr;
+    }
+  }
   if (options.max_context > c.MaxContextLength()) {
     AssignError(error_msg, "executor context exceeds the model context");
     return nullptr;
@@ -735,6 +794,33 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   // Pinned host staging serves both scratch sets: T is the widest pass.
   const std::size_t T = e->options_.max_batch;
   const std::size_t Tn = e->narrow_batch_;
+  if (options.streamed_experts) {
+    // Routed-ID scratch is owned by this executor's stream pool (see mmid),
+    // not frozen process-wide; account its worst-case size in the budget and
+    // reserve pool headroom for it alongside the quantized tier's workspace.
+    const std::size_t id_rows = T * c.num_experts_used;
+    const std::size_t id_blocks = (id_rows + 255) / 256;
+    const std::size_t ids_bytes =
+        (id_rows + id_blocks * (std::size_t{c.num_experts} + 1)) *
+        sizeof(std::int32_t);
+    if (ids_bytes >
+        std::numeric_limits<std::size_t>::max() - kQfnMmqScratchReserveBytes) {
+      AssignError(error_msg, "QFN routed-ID scratch size overflows");
+      return nullptr;
+    }
+    e->qfn_workspace_bytes_ = kQfnMmqScratchReserveBytes + ids_bytes;
+    if (qwen4exp_mmq_reserve_scratch_for_stream(
+            e->stream_, e->qfn_workspace_bytes_, 1) != 0) {
+      AssignError(error_msg, "failed to reserve QFN scratch before inference");
+      return nullptr;
+    }
+    e->qfn_workspace_bytes_ =
+        qwen4exp_mmq_scratch_committed_bytes_for_stream(e->stream_);
+    if (e->qfn_workspace_bytes_ == 0) {
+      AssignError(error_msg, "QFN scratch reported no committed capacity");
+      return nullptr;
+    }
+  }
   e->blaslt_ = BlasLt::Create(e->stream_, error_msg);
   if (e->blaslt_ == nullptr) {
     return nullptr;
@@ -762,35 +848,40 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   const std::size_t slots = T * c.num_experts_used;
   auto& a = e->allocations_;
   Scratch& s = e->s_;
-  auto f32 = [&](std::size_t n) { return Alloc<float>(a, n, error_msg); };
+  auto f32 = [&](std::size_t n) {
+    return Alloc<float>(a, n, error_msg, &e->scratch_allocated_bytes_);
+  };
   for (void*& slot : s.x_q8) {
     slot = Alloc<std::uint8_t>(
         a,
         qwen4exp_mmq_q8_1_bytes(static_cast<int>(kVecBatch),
                                 static_cast<int>(model.max_q8_cols())),
-        error_msg);
+        error_msg, &e->scratch_allocated_bytes_);
   }
   const auto q8_1 = [&](std::size_t k) {
     return Alloc<std::uint8_t>(
         a,
         qwen4exp_mmq_q8_1_bytes(static_cast<int>(kVecBatch),
                                 static_cast<int>(k)),
-        error_msg);
+        error_msg, &e->scratch_allocated_bytes_);
   };
   s.xn_q8_1 = q8_1(hc_dim);
   s.lo_q8_1 = q8_1(c.hc_low_rank);
   s.mixed_q8_1 = q8_1(hidden);
   s.gdn_q8_1 = q8_1(c.SsmValueDim());
   s.ctx_q8_1 = q8_1(c.AttentionQDim());
-  e->hc_fused_state_ = Alloc<std::uint8_t>(
-      a, e->options_.ops->hc_mix_q8_fused_state_bytes(), error_msg);
-  e->gdn_fused_state_ = Alloc<std::uint8_t>(a, GdnFusedStateBytes(), error_msg);
-  e->router_fused_state_ =
-      Alloc<std::uint8_t>(a, RouterFusedStateBytes(), error_msg);
-  e->moe_down_q8_state_ = Alloc<std::uint32_t>(
-      a, std::size_t{32} * (kMoeDownQ8Rows / 32), error_msg);
-  e->indexer_fused_state_ =
-      Alloc<std::uint8_t>(a, IndexerFusedStateBytes(), error_msg);
+  e->hc_fused_state_ =
+      Alloc<std::uint8_t>(a, e->options_.ops->hc_mix_q8_fused_state_bytes(),
+                          error_msg, &e->scratch_allocated_bytes_);
+  e->gdn_fused_state_ = Alloc<std::uint8_t>(a, GdnFusedStateBytes(), error_msg,
+                                            &e->scratch_allocated_bytes_);
+  e->router_fused_state_ = Alloc<std::uint8_t>(
+      a, RouterFusedStateBytes(), error_msg, &e->scratch_allocated_bytes_);
+  e->moe_down_q8_state_ =
+      Alloc<std::uint32_t>(a, std::size_t{32} * (kMoeDownQ8Rows / 32),
+                           error_msg, &e->scratch_allocated_bytes_);
+  e->indexer_fused_state_ = Alloc<std::uint8_t>(
+      a, IndexerFusedStateBytes(), error_msg, &e->scratch_allocated_bytes_);
   e->mask_words_ = c.SparseMaskWords(e->context_capacity_);
   // Keep score/selection traffic near the device cache size. Captured
   // verification still needs all its rows at the maximum context.
@@ -803,8 +894,9 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
                         kAttnSplits * (c.head_dim + 2));
   s.attn_lists = Alloc<std::uint32_t>(
       a, std::size_t{kVecBatch} * (c.indexer_top_k / c.compress_ratio),
-      error_msg);
-  s.attn_counts = Alloc<std::uint32_t>(a, kVecBatch, error_msg);
+      error_msg, &e->scratch_allocated_bytes_);
+  s.attn_counts = Alloc<std::uint32_t>(a, kVecBatch, error_msg,
+                                       &e->scratch_allocated_bytes_);
   if (c.ple_layer >= 0) {
     s.ple_history_scratch =
         f32(static_cast<std::size_t>(c.PleConvHistory()) * hc_dim);
@@ -830,16 +922,30 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     if (ngram)
       ngram->ReserveGather(T * c.ple_heads);
   }
-  s.expert_counts = Alloc<std::uint32_t>(a, c.num_experts, error_msg);
-  s.routed_bounds = Alloc<std::int32_t>(a, c.num_experts + 1, error_msg);
-  s.routed_cursors = Alloc<std::int32_t>(a, c.num_experts, error_msg);
+  s.expert_counts = Alloc<std::uint32_t>(a, c.num_experts, error_msg,
+                                         &e->scratch_allocated_bytes_);
+  s.routed_bounds = Alloc<std::int32_t>(a, c.num_experts + 1, error_msg,
+                                        &e->scratch_allocated_bytes_);
+  s.routed_cursors = Alloc<std::int32_t>(a, c.num_experts, error_msg,
+                                         &e->scratch_allocated_bytes_);
   // Buffers with a row per pass token, whole at the narrow width.
   if (!e->CarveRowScratch(s, Tn, [&](std::size_t bytes) -> void* {
-        return Alloc<std::uint8_t>(a, bytes, error_msg);
+        return Alloc<std::uint8_t>(a, bytes, error_msg,
+                                   &e->scratch_allocated_bytes_);
       }))
     return nullptr;
   // A prefill pass's head also takes its checkpoints' last rows.
   s.logits = f32(static_cast<std::size_t>(e->HeadRowCapacity()) * c.vocab_size);
+  if (options.streamed_experts) {
+    e->lookahead_norm_ = f32(T * hc_dim);
+    e->lookahead_mixed_ = f32(T * hidden);
+    e->lookahead_inject_ = f32(T * c.hc_count * HcInjectParts(hidden));
+    e->lookahead_router_ = f32(T * (c.num_experts + 1));
+    e->lookahead_ids_ =
+        Alloc<std::int32_t>(a, slots, error_msg, &e->scratch_allocated_bytes_);
+    e->lookahead_weights_ =
+        Alloc<float>(a, slots, error_msg, &e->scratch_allocated_bytes_);
+  }
   {
     void* control = nullptr;
     void* tokens = nullptr;
@@ -883,16 +989,21 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
                    !model.layers().empty() &&
                    model.layers()[0].hc_ffn.down.type == GgmlType::kQ8_0;
   if (model.has_mtp() || e->dflash2()) {
-    s.mtp_argmax = Alloc<ArgmaxCandidate>(a, kArgmaxParts, error_msg);
+    s.mtp_argmax = Alloc<ArgmaxCandidate>(a, kArgmaxParts, error_msg,
+                                          &e->scratch_allocated_bytes_);
     // The draft token and its confidence (float bits), one host transfer.
-    s.mtp_token = Alloc<std::int32_t>(a, 2, error_msg);
-    s.draft_head_ids = Alloc<std::int32_t>(a, kDraftHeadRows, error_msg);
+    s.mtp_token =
+        Alloc<std::int32_t>(a, 2, error_msg, &e->scratch_allocated_bytes_);
+    s.draft_head_ids = Alloc<std::int32_t>(a, kDraftHeadRows, error_msg,
+                                           &e->scratch_allocated_bytes_);
     const auto candidate_ids = std::max<std::size_t>(
         MtpCandidateWorkspaceSize(c.vocab_size),
         e->options_.max_speculative * kArgmaxParts *
             sizeof(PenaltyArgmaxCandidate) / sizeof(std::uint32_t));
-    s.mtp_ids = Alloc<std::uint32_t>(a, candidate_ids, error_msg);
-    s.mtp_scratch_ids = Alloc<std::uint32_t>(a, candidate_ids, error_msg);
+    s.mtp_ids = Alloc<std::uint32_t>(a, candidate_ids, error_msg,
+                                     &e->scratch_allocated_bytes_);
+    s.mtp_scratch_ids = Alloc<std::uint32_t>(a, candidate_ids, error_msg,
+                                             &e->scratch_allocated_bytes_);
     // Final selection consumes intermediate IDs before writing its scores.
     // Pack those scores behind the 64 returned IDs for one host transfer.
     s.mtp_scores = reinterpret_cast<float*>(s.mtp_ids + kMtpCandidates);
@@ -910,15 +1021,17 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     const auto rows = std::min<std::size_t>(7, e->options_.max_speculative - 1);
     if (rows != 0) {
       e->verification_ids_ = Alloc<std::uint32_t>(
-          a, rows * MtpCandidateWorkspaceSize(c.vocab_size), error_msg);
+          a, rows * MtpCandidateWorkspaceSize(c.vocab_size), error_msg,
+          &e->scratch_allocated_bytes_);
       e->verification_scratch_ids_ = Alloc<std::uint32_t>(
-          a, rows * MtpCandidateWorkspaceSize(c.vocab_size), error_msg);
+          a, rows * MtpCandidateWorkspaceSize(c.vocab_size), error_msg,
+          &e->scratch_allocated_bytes_);
       const auto mask_words = (c.vocab_size + 31U) / 32U;
-      e->verification_allowed_masks_ =
-          Alloc<std::uint32_t>(a, rows * mask_words, error_msg);
+      e->verification_allowed_masks_ = Alloc<std::uint32_t>(
+          a, rows * mask_words, error_msg, &e->scratch_allocated_bytes_);
       const auto candidates = rows * (kMtpCandidates + kCompactPenaltyLimit);
-      e->verification_candidates_ =
-          Alloc<sampling::LogitCandidate>(a, candidates, error_msg);
+      e->verification_candidates_ = Alloc<sampling::LogitCandidate>(
+          a, candidates, error_msg, &e->scratch_allocated_bytes_);
       if (!Check(e->host_allocations_.Allocate(
                      &e->verification_allowed_masks_host_,
                      rows * mask_words * sizeof(std::uint32_t)),
@@ -933,7 +1046,43 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
                  "verification penalties", error_msg))
         return nullptr;
       e->verification_penalty_capacity_ = rows * kCompactPenaltyLimit;
+      e->scratch_allocated_bytes_ +=
+          rows * kCompactPenaltyLimit * sizeof(sampling::TokenPenalty);
       e->verification_penalty_host_.reserve(e->verification_penalty_capacity_);
+    }
+  }
+  if (options.streamed_experts) {
+    const std::size_t batch_logit_bytes =
+        std::size_t{8} *
+        std::min<std::uint32_t>(8, e->options_.max_logit_rows) * c.vocab_size *
+        sizeof(float);
+    if (!Check(hip::AllocateDevice(&e->batch_logits_, batch_logit_bytes),
+               "batch logits", error_msg)) {
+      return nullptr;
+    }
+    e->scratch_allocated_bytes_ += batch_logit_bytes;
+    if (!Check(e->host_allocations_.Allocate(&e->batch_controls_,
+                                             8 * sizeof(Session::Control)),
+               "pinned decode controls", error_msg) ||
+        !Check(e->host_allocations_.Allocate(&e->batch_candidates_host_,
+                                             8 * sizeof(MtpCandidateLogits)),
+               "pinned batch candidates", error_msg)) {
+      return nullptr;
+    }
+    for (std::size_t i = 0; i < 8; ++i)
+      std::construct_at(e->batch_candidates_host_ + i);
+    if (c.ssm_head_dim == 128 && c.ssm_conv_kernel == 4) {
+      const std::size_t batch_gdn_bytes =
+          std::size_t{c.num_layers} * 8 * sizeof(GdnBatchItem);
+      if (!Check(e->host_allocations_.Allocate(
+                     &e->batch_gdn_host_, batch_gdn_bytes, hipHostMallocMapped),
+                 "pinned batched recurrent descriptors", error_msg) ||
+          !Check(
+              hipHostGetDevicePointer(reinterpret_cast<void**>(&e->batch_gdn_),
+                                      e->batch_gdn_host_, 0),
+              "mapped batched recurrent descriptors", error_msg)) {
+        return nullptr;
+      }
     }
   }
   for (void* p : a) {
@@ -942,6 +1091,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     }
   }
   e->narrow_s_ = s;
+  e->pass_tokens_base_ = e->narrow_s_.tokens;
   e->scratch_rows_ = e->narrow_batch_;
   if (e->scratch_arena_) {
     // Wide passes run on further sets of the row buffers, one per width,
@@ -951,6 +1101,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
       (void)e->scratch_arena_->StartSet();
       Scratch& wide = e->wide_sets_.emplace_back(s);
       if (!e->CarveRowScratch(wide, width, [&](std::size_t bytes) {
+            e->scratch_allocated_bytes_ += bytes;
             return e->scratch_arena_->Take(bytes, 0, error_msg);
           }))
         return nullptr;
@@ -985,6 +1136,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
                  error_msg))
         return nullptr;
       e->allocations_.push_back(e->stage_scratch_);
+      e->scratch_allocated_bytes_ += bytes;
     }
     if (!e->stages_->Attach({e->stage_scratch_, bytes, e->stream_, limits},
                             error_msg))
@@ -1017,6 +1169,10 @@ ext::qwen::qwen4exp::Layer Executor::LayerHandle(
       &l < prompt_layers_.data() + prompt_layers_.size())
     return fn::LayerAccess::Make(
         &l, static_cast<std::uint32_t>(&l - prompt_layers_.data()));
+  if (!streamed_layers_.empty() && &l >= streamed_layers_.data() &&
+      &l < streamed_layers_.data() + streamed_layers_.size())
+    return fn::LayerAccess::Make(
+        &l, static_cast<std::uint32_t>(&l - streamed_layers_.data()));
   return fn::LayerAccess::Make(&l, fn::Layer::kMtp);
 }
 
@@ -1172,7 +1328,7 @@ bool Executor::CarveRowScratch(
     s.ple_conv = s.xn;
   }
   s.router = f32(T * (c.num_experts + 1));
-  s.ids = i32(slots);
+  s.ids = i32(shadow_raw_ids_enabled_ ? 2 * slots : slots);
   const std::size_t compact = RoutedCompactRows(slots, c.num_experts);
   s.rows_token = i32(compact);
   s.rows_slot = i32(compact);
@@ -1253,6 +1409,10 @@ bool Executor::CalibrateDecodeOverlap(std::string* error_msg) {
       platform::ModuleLoaded("librocprofiler-sdk.so.1"))
     return true;
   const auto& layers = model_->layers();
+  if (options_.streamed_experts ||
+      std::any_of(layers.begin(), layers.end(),
+                  [](const DeviceLayer& l) { return l.experts_streamed; }))
+    return true;
   // Only Q8_0 shared experts overlap (see Moe).
   if (std::none_of(layers.begin(), layers.end(), [](const DeviceLayer& l) {
         return l.shexp_gate.type == GgmlType::kQ8_0 &&
@@ -1390,6 +1550,14 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
       (!ClearDraftRows(*s, 0, error_msg) ||
        !AppendDraftRows(*s, 0, model_->draft_specials(), error_msg) ||
        !Check(hipStreamSynchronize(stream_), "draft table init", error_msg))) {
+    return nullptr;
+  }
+  // Streamed experts cannot grow rollback scratch later: every session
+  // reserves its worst-case rollback rows here, before serving.
+  if (options_.streamed_experts && mode == core::SessionMode::kSpeculative &&
+      options_.max_speculative > 1 &&
+      !EnsureRollback(*s, options_.max_speculative - 1, error_msg,
+                      /*reserve_streamed=*/true)) {
     return nullptr;
   }
   return s;
@@ -1576,9 +1744,15 @@ bool Executor::DraftLogits(const Session& session, const float* x,
 }
 
 bool Executor::EnsureRollback(Session& session, std::uint32_t depth,
-                              std::string* error_msg) const {
+                              std::string* error_msg,
+                              bool reserve_streamed) const {
   if (depth <= session.rollback_depth_)
     return true;
+  if (options_.streamed_experts && !reserve_streamed) {
+    AssignError(error_msg,
+                "session rollback depth exceeds its load-time reservation");
+    return false;
+  }
   if (depth >= options_.max_verify ||
       depth > std::size(session.ple_snapshots_.rows) ||
       session.spec_tokens_ != 0) {
@@ -1890,7 +2064,17 @@ std::size_t Executor::SessionBytes(core::SessionMode mode,
   const auto count = gufo::mem::DemandMapped() ? gufo::mem::StateBytes::kPages
                                                : gufo::mem::StateBytes::kSize;
   return DeclareSessionState(mode, max_context).state.Bytes(count) +
-         RollbackBytes(rollback_depth);
+         RollbackBytes(rollback_depth) + GdnRingBytes();
+}
+
+std::size_t Executor::GdnRingBytes() const noexcept {
+  const auto& c = config();
+  const std::size_t linear =
+      c.num_layers - c.num_layers / c.full_attention_interval;
+  return linear * kGdnChainSlots *
+         GdnRollbackRowFloats(1, c.ssm_num_k_heads, c.ssm_num_v_heads,
+                              c.ssm_head_dim) *
+         sizeof(float);
 }
 
 std::size_t Executor::DeferredScratchBytes() const {
@@ -1923,6 +2107,13 @@ std::size_t Executor::DeferredScratchBytes() const {
              sizeof(float);
   // Committed spare blocks for captures, whether or not they exist yet.
   return bytes + SnapshotAllocator::SpareBytes(mutable_bytes);
+}
+
+std::size_t Executor::ScratchBytes() const noexcept {
+  return qfn_workspace_bytes_ > std::numeric_limits<std::size_t>::max() -
+                                    scratch_allocated_bytes_
+             ? std::numeric_limits<std::size_t>::max()
+             : scratch_allocated_bytes_ + qfn_workspace_bytes_;
 }
 
 const void* Executor::ReadyQ8(const float* x, std::uint32_t n_tokens,

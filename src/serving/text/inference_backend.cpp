@@ -462,6 +462,16 @@ std::uint32_t InferenceBackend::max_context() const {
   return state != nullptr ? state->max_context : 0;
 }
 
+std::string InferenceBackend::ssd_stats_report() const {
+#if defined(ENGINE_ENABLE_HIP)
+  const auto state = impl_->Snapshot();
+  return state != nullptr ? state->scheduler->runner().SsdStatsReport()
+                          : std::string{};
+#else
+  return {};
+#endif
+}
+
 std::vector<InferenceBackend::SessionState> InferenceBackend::session_states()
     const {
   const auto state = impl_->Snapshot();
