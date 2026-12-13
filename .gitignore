@@ -121,3 +121,7 @@ tests/quality/compsec.json
 
 # Claude Code local settings
 .claude/settings.local.json
+
+# Fork Docker runtime
+.env
+results/

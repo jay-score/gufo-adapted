@@ -1,20 +1,21 @@
-name: gufo-shadow-prefetch
+name: gufo-ssd-streaming
 
 x-gufo-env: &gufo-env
   MODEL_PATH: ${MODEL_PATH:?set MODEL_PATH in .env}
-  SPECULATIVE: ${SPECULATIVE:-mtp}
-  MTP_MODEL_PATH: ${MTP_MODEL_PATH:-}
+  SERVED_MODEL_NAME: ${SERVED_MODEL_NAME:-gufo-flash-next-q4}
+  SPECULATIVE: ${SPECULATIVE:-dflash2}
   DFLASH_MODEL_PATH: ${DFLASH_MODEL_PATH:-}
+  MTP_MODEL_PATH: ${MTP_MODEL_PATH:-}
   MEMORY_BUDGET_GB: ${MEMORY_BUDGET_GB:-44}
-  CTX_SIZE: ${CTX_SIZE:-65536}
+  CTX_SIZE: ${CTX_SIZE:-32768}
   CACHE_ROUTER_BONUS: ${CACHE_ROUTER_BONUS:-0.75}
+  CACHE_PRIOR_BIAS: ${CACHE_PRIOR_BIAS:-0.5}
+  CACHE_SLOT_PROFILE: ${CACHE_SLOT_PROFILE:-skewed}
+  CACHE_DISK_BYTES: ${CACHE_DISK_BYTES:-17179869184}
   SHADOW_PREFETCH_STREAK: ${SHADOW_PREFETCH_STREAK:-3}
   SHADOW_PREFETCH_STREAK_36: ${SHADOW_PREFETCH_STREAK_36:-3}
   SHADOW_PREFETCH_MAX_RANK: ${SHADOW_PREFETCH_MAX_RANK:-1}
   SHADOW_PREFETCH_ACCEPTED_ONLY: ${SHADOW_PREFETCH_ACCEPTED_ONLY:-0}
-  CACHE_PRIOR_BIAS: ${CACHE_PRIOR_BIAS:-0.5}
-  CACHE_SLOT_PROFILE: ${CACHE_SLOT_PROFILE:-skewed}
-  CACHE_DISK_BYTES: ${CACHE_DISK_BYTES:-17179869184}
   MTP_VERIFY_ACCEPTANCE_FLOOR: ${MTP_VERIFY_ACCEPTANCE_FLOOR:-0.15}
   MAX_TOKENS: ${MAX_TOKENS:-12288}
   TEMPERATURE: ${TEMPERATURE:-0.6}
@@ -35,7 +36,7 @@ x-gufo-env: &gufo-env
   XDG_DATA_HOME: /data/gufo
 
 x-gufo-runtime: &gufo-runtime
-  image: ${GUFO_IMAGE:-gufo-shadow-prefetch:local}
+  image: ${GUFO_IMAGE:-gufo-ssd-streaming:local}
   init: true
   devices:
     - /dev/kfd
@@ -56,31 +57,33 @@ services:
   serve:
     <<: *gufo-runtime
     build:
-      context: ../..
-      dockerfile: contrib/shadow-prefetch-docker/Dockerfile
+      context: .
+      dockerfile: Dockerfile
       args:
         GUFO_FLAKE_ATTR: release
         GUFO_REVISION: ${GUFO_REVISION:-unknown}
     environment: *gufo-env
     ports:
-      - "127.0.0.1:${GUFO_PORT:-8080}:8080"
+      - "127.0.0.1:${GUFO_PORT:-18082}:18082"
     volumes:
-      - ${MODELS_DIR:-/mnt/models}:/models:ro
-      - ${CACHE_DIR:-/mnt/cache}:/cache:rw
+      - ${MODELS_DIR:-/mnt/models}:/mnt/models:ro
+      - ${CACHE_DIR:-${HOME}/.cache/gufo-cache}:/cache:rw
       - ${GUFO_DATA_DIR:-${HOME}/.local/share/gufo}:/data/gufo:rw
     command:
       - serve
       - llm
       - --model
       - ${MODEL_PATH}
+      - --served-model-name
+      - ${SERVED_MODEL_NAME:-gufo-flash-next-q4}
       - --host
       - 0.0.0.0
       - --port
-      - "8080"
+      - "18082"
       - --memory-budget-gb
       - ${MEMORY_BUDGET_GB:-44}
       - --context
-      - ${CTX_SIZE:-65536}
+      - ${CTX_SIZE:-32768}
       - -n
       - ${MAX_TOKENS:-12288}
       - -t
@@ -125,28 +128,7 @@ services:
     entrypoint: ["/usr/local/bin/bench-compare.sh", "--in-container"]
     environment: *gufo-env
     volumes:
-      - ${MODELS_DIR:-/mnt/models}:/models:ro
-      - ${CACHE_DIR:-/mnt/cache}:/cache:rw
+      - ${MODELS_DIR:-/mnt/models}:/mnt/models:ro
+      - ${CACHE_DIR:-${HOME}/.cache/gufo-cache}:/cache:rw
       - ${GUFO_DATA_DIR:-${HOME}/.local/share/gufo}:/data/gufo:rw
       - ${RESULTS_DIR:-./results}:/results:rw
-
-  # Optional Qwen4-35B-A3B comparison service. Its engine is a separate copy
-  # of Flash-Next's and does not stream experts, so this service uses core
-  # flags only: no --memory-budget-gb, cache-slot, router-bonus or shadow
-  # options. Qwen4 has an embedded MTP head; --mtp-model is only needed for
-  # its optional separate head.
-  serve-qwen4:
-    <<: *gufo-runtime
-    profiles: ["qwen4"]
-    entrypoint: ["/usr/local/bin/qwen4-entrypoint.sh"]
-    environment:
-      MODEL_PATH_QWEN4: ${MODEL_PATH_QWEN4:-}
-      QWEN4_CTX: ${QWEN4_CTX:-16384}
-      CACHE_DISK_BYTES: ${CACHE_DISK_BYTES:-17179869184}
-      XDG_DATA_HOME: /data/gufo
-    ports:
-      - "127.0.0.1:${GUFO_QWEN4_PORT:-8081}:8080"
-    volumes:
-      - ${MODELS_DIR:-/mnt/models}:/models:ro
-      - ${CACHE_DIR:-/mnt/cache}:/cache:rw
-      - ${GUFO_DATA_DIR:-${HOME}/.local/share/gufo}:/data/gufo:rw

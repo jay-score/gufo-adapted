@@ -1,0 +1,12 @@
+.git
+.jj
+.direnv
+build
+Build
+result
+result-*
+.cache
+.env
+results
+temp
+*.gguf
