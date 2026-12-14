@@ -142,3 +142,18 @@ git push --force-with-lease origin ssd-streaming
 ```
 
 If a rebase fails badly, abort cleanly with `git rebase --abort` or restore from the `working-v042` tag.
+
+## Acknowledgments & Prior Work
+
+Several SSD-streaming design ideas in this fork were inspired by
+[`skeggsguy/Flash-next-ssd`](https://github.com/skeggsguy/Flash-next-ssd)
+and its Apple Silicon Qwen3.8-Flash-Next streaming work, including:
+
+- **Decoupled staging / "reading room" carousel:** separating the SSD
+  prefetch ring buffer from the resident expert cache so NVMe reads
+  overlap with GPU compute instead of running in serial waves.
+- **Lookahead expert prefetching:** predicting and prefetching experts
+  ahead of the active layer to hide storage latency during decode.
+- **Bounded 64 GiB memory-budget profiles & disk-backed prompt caching:**
+  keeping resident weights within strict RAM budgets while persisting
+  prefix/KV checkpoints on NVMe.
