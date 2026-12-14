@@ -25,34 +25,17 @@
 #include <unordered_set>
 #include <utility>
 
-#include "src/platform/os/gpu_budget.hpp"
-#include "src/runtime/hip/admission_memory.hpp"
 #include "src/runtime/hip/moe_cache/ssd_batch_reader.hpp"
 #include "src/runtime/hip/moe_cache/ssd_stats.hpp"
+#include "src/runtime/hip/wddm_budget.hpp"
 
 namespace gufo::storage {
 
 ArenaMode ResolveArenaMode(ArenaMode mode) noexcept {
   if (mode != ArenaMode::kAuto)
     return mode;
-  int device = 0;
-  hipDeviceProp_t properties{};
-  if (hipGetDevice(&device) != hipSuccess ||
-      hipGetDeviceProperties(&properties, device) != hipSuccess)
-    return ArenaMode::kHostMapped;
-  const std::string_view arch(
-      properties.gcnArchName,
-      strnlen(properties.gcnArchName, sizeof(properties.gcnArchName)));
-  const auto node =
-      gufo::hip::DxgiNodeFromMask(properties.luidDeviceNodeMask, arch);
-  if (!node.has_value())
-    return ArenaMode::kHostMapped;
-  std::array<std::uint8_t, 8> luid{};
-  static_assert(sizeof(luid) == sizeof(properties.luid));
-  std::memcpy(luid.data(), properties.luid, luid.size());
-  return gufo::platform::QueryGpuLocalBudget(luid, *node).has_value()
-             ? ArenaMode::kDevice
-             : ArenaMode::kHostMapped;
+  return gufo::hip::DeviceUsesWddmBudget() ? ArenaMode::kDevice
+                                           : ArenaMode::kHostMapped;
 }
 
 namespace {
@@ -114,6 +97,10 @@ struct PrefetchJob {
   bool got_result{false};
   bool transfer_submitted{false};
   bool transfer_failed{false};
+  bool needs_stream_drain{false};
+  bool stream_draining{false};
+  bool stream_drained{false};
+  std::size_t event_waiters{0};
   bool prefill{false};
   bool promoted{false};
   bool finalized{false};
@@ -296,6 +283,7 @@ struct ExpertCacheManager::Impl {
   ArenaMode arena_mode{ArenaMode::kHostMapped};
   std::unique_ptr<StagingRing> staging_ring;
   hipStream_t transfer_stream{nullptr};
+  std::vector<hipEvent_t> free_events;
   std::mutex mutex;
   SsdStats* stats{nullptr};
   float cache_prior_bias{0.0F};
@@ -452,11 +440,41 @@ struct ExpertCacheManager::Impl {
     }
   }
 
+  bool AcquireEventLocked(hipEvent_t* event) noexcept {
+    if (event == nullptr)
+      return false;
+    if (!free_events.empty()) {
+      *event = free_events.back();
+      free_events.pop_back();
+      return true;
+    }
+    return hipEventCreateWithFlags(event, hipEventDisableTiming) == hipSuccess;
+  }
+
+  void ReleaseEventLocked(hipEvent_t event) noexcept {
+    if (event == nullptr)
+      return;
+    try {
+      free_events.push_back(event);
+    } catch (...) {
+      (void)hipEventDestroy(event);
+    }
+  }
+
+  void ReleaseJobEventLocked(const std::shared_ptr<PrefetchJob>& job) noexcept {
+    if (job->transfer_event != nullptr) {
+      ReleaseEventLocked(job->transfer_event);
+      job->transfer_event = nullptr;
+    }
+  }
+
   /// Advances one job without blocking. Returns true once the job finalized.
   bool PumpJobLocked(CacheLayer& cache,
                      const std::shared_ptr<PrefetchJob>& job) {
     if (job->finalized)
       return true;
+    if (job->needs_stream_drain && !job->stream_drained)
+      return false;
     if (!job->result_ready) {
       if (!job->result.valid() || job->result.wait_for(std::chrono::nanoseconds{
                                       0}) != std::future_status::ready) {
@@ -494,13 +512,19 @@ struct ExpertCacheManager::Impl {
                                 hipMemcpyHostToDevice, transfer_stream);
         if (status != hipSuccess) {
           job->transfer_failed = true;
+          if (any_copy)
+            job->needs_stream_drain = true;
           break;
         }
         any_copy = true;
       }
-      if (status == hipSuccess && any_copy && job->transfer_event != nullptr) {
-        if (hipEventRecord(job->transfer_event, transfer_stream) != hipSuccess)
+      if (status == hipSuccess && any_copy) {
+        if (job->transfer_event == nullptr ||
+            hipEventRecord(job->transfer_event, transfer_stream) !=
+                hipSuccess) {
           job->transfer_failed = true;
+          job->needs_stream_drain = true;
+        }
       }
       job->transfer_submitted = true;
     }
@@ -513,6 +537,8 @@ struct ExpertCacheManager::Impl {
       if (status != hipSuccess)
         job->transfer_failed = true;
     }
+    if (job->needs_stream_drain && !job->stream_drained)
+      return false;
 
     // The GPU must finish reading staging before its leases can be reused and
     // before any slot is exposed as ready.
@@ -554,6 +580,8 @@ struct ExpertCacheManager::Impl {
       }
     }
     job->finalized = true;
+    if (job->event_waiters == 0)
+      ReleaseJobEventLocked(job);
     if (job->transaction != nullptr) {
       if (job->transaction->pending_jobs != 0)
         --job->transaction->pending_jobs;
@@ -565,38 +593,77 @@ struct ExpertCacheManager::Impl {
   /// Waits for one job outside the manager mutex, pumping its transfer under
   /// the lock and synchronizing its event without it.
   void WaitPrefetchJob(const std::shared_ptr<PrefetchJob>& job) {
-    if (job == nullptr || job->finalized)
+    if (job == nullptr)
       return;
-    if (!job->result_ready && job->result.valid()) {
+    std::shared_future<SsdReadBatchResult> pending;
+    {
+      const std::lock_guard<std::mutex> lock(mutex);
+      if (job->finalized)
+        return;
+      if (!job->result_ready && job->result.valid())
+        pending = job->result;
+    }
+    if (pending.valid()) {
       try {
-        job->result.wait();
+        pending.wait();
       } catch (...) {
       }
     }
     for (;;) {
       hipEvent_t event = nullptr;
       bool finalized = false;
+      bool drain_stream = false;
       {
         const std::lock_guard<std::mutex> lock(mutex);
+        if (job->finalized) {
+          if (job->event_waiters == 0)
+            ReleaseJobEventLocked(job);
+          return;
+        }
         CacheLayer* cache = job->cache;
         if (cache == nullptr) {
           ReleaseJobStaging(job);
           job->finalized = true;
+          if (job->event_waiters == 0)
+            ReleaseJobEventLocked(job);
           return;
         }
         finalized = PumpJobLocked(*cache, job);
-        if (!finalized && job->transfer_submitted && !job->transfer_failed)
+        if (!finalized && job->needs_stream_drain && !job->stream_drained &&
+            !job->stream_draining) {
+          job->stream_draining = true;
+          drain_stream = true;
+        }
+        if (!finalized && job->transfer_submitted && !job->transfer_failed &&
+            job->transfer_event != nullptr) {
+          ++job->event_waiters;
           event = job->transfer_event;
+        }
       }
       if (finalized)
         return;
+      if (drain_stream) {
+        const hipError_t status = hipStreamSynchronize(transfer_stream);
+        const std::lock_guard<std::mutex> lock(mutex);
+        job->stream_draining = false;
+        job->stream_drained = true;
+        if (status != hipSuccess)
+          job->transfer_failed = true;
+        continue;
+      }
       if (event == nullptr) {
         std::this_thread::yield();
         continue;
       }
-      if (hipEventSynchronize(event) != hipSuccess) {
+      const hipError_t status = hipEventSynchronize(event);
+      {
         const std::lock_guard<std::mutex> lock(mutex);
-        job->transfer_failed = true;
+        if (job->event_waiters != 0)
+          --job->event_waiters;
+        if (status != hipSuccess)
+          job->transfer_failed = true;
+        if (job->finalized && job->event_waiters == 0)
+          ReleaseJobEventLocked(job);
       }
     }
   }
@@ -645,8 +712,12 @@ struct ExpertCacheManager::Impl {
 
   void Shutdown() noexcept {
     DrainPrefetch();
-    if (transfer_stream != nullptr) {
+    if (transfer_stream != nullptr)
       (void)hipStreamSynchronize(transfer_stream);
+    for (const hipEvent_t event : free_events)
+      (void)hipEventDestroy(event);
+    free_events.clear();
+    if (transfer_stream != nullptr) {
       (void)hipStreamDestroy(transfer_stream);
       transfer_stream = nullptr;
     }
@@ -1632,14 +1703,18 @@ bool ExpertCacheManager::Prefetch(std::uint32_t layer_id,
     job->staging_leases = std::move(group.staging_leases);
     try {
       if (impl_->arena_mode == ArenaMode::kDevice &&
-          hipEventCreateWithFlags(&job->transfer_event,
-                                  hipEventDisableTiming) != hipSuccess) {
+          !impl_->AcquireEventLocked(&job->transfer_event)) {
         SetError(error_msg,
                  "hipEventCreateWithFlags failed for expert transfer");
         impl_->ReleaseJobStaging(job);
         for (std::size_t i = 0; i < job->slots.size(); ++i)
           fail_prefetch_read(job->slots[i], job->generations[i]);
         release_group_staging();
+        for (auto& [remaining_path, remaining] : groups) {
+          (void)remaining_path;
+          for (std::size_t i = 0; i < remaining.slots.size(); ++i)
+            fail_prefetch_read(remaining.slots[i], remaining.generations[i]);
+        }
         if (transaction != nullptr) {
           transaction->submission_finished = true;
           impl_->MaybeReleaseSpeculativeTransaction(cache, transaction);
@@ -1668,6 +1743,7 @@ bool ExpertCacheManager::Prefetch(std::uint32_t layer_id,
         cache.prefetch_jobs.push_back(job);
       } else {
         impl_->ReleaseJobStaging(job);
+        impl_->ReleaseJobEventLocked(job);
         for (std::size_t i = 0; i < job->slots.size(); ++i)
           fail_prefetch_read(job->slots[i], job->generations[i]);
       }
@@ -2160,16 +2236,24 @@ bool ExpertCacheManager::Resolve(
     }
   }
 
-  struct HipEventGuard {
+  struct DemandEventGuard {
+    Impl* impl;
+    std::unique_lock<std::mutex>* lock;
     hipEvent_t event{nullptr};
-    ~HipEventGuard() {
-      if (event != nullptr)
-        (void)hipEventDestroy(event);
+    ~DemandEventGuard() {
+      if (event == nullptr)
+        return;
+      if (lock->owns_lock()) {
+        impl->ReleaseEventLocked(event);
+      } else {
+        lock->lock();
+        impl->ReleaseEventLocked(event);
+        lock->unlock();
+      }
     }
-  } demand_event;
+  } demand_event{impl_.get(), &lock};
   if (device_arenas && !reads.empty() &&
-      hipEventCreateWithFlags(&demand_event.event, hipEventDisableTiming) !=
-          hipSuccess) {
+      !impl_->AcquireEventLocked(&demand_event.event)) {
     SetError(error_msg, "hipEventCreateWithFlags failed for demand transfer");
     impl_->Rollback(cache, newly_reserved);
     return false;
@@ -2324,7 +2408,7 @@ bool ExpertCacheManager::Resolve(
         if (hipEventSynchronize(demand_event.event) != hipSuccess &&
             io_error.empty())
           io_error = "expert demand H2D transfer failed";
-      } else if (copied || !io_error.empty()) {
+      } else if (copied) {
         if (hipStreamSynchronize(impl_->transfer_stream) != hipSuccess &&
             io_error.empty())
           io_error = "expert demand H2D transport failed";

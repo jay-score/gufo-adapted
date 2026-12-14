@@ -16,6 +16,7 @@
 #include "src/platform/os/os_info.hpp"
 #include "src/runtime/hip/admission_memory.hpp"
 #include "src/runtime/hip/state_memory.hpp"
+#include "src/runtime/hip/wddm_budget.hpp"
 #include "src/runtime/logging/logging.hpp"
 
 namespace gufo::hip {
@@ -34,54 +35,6 @@ struct AdmissionMemory {
   /// with kAdmissionHostMarginBytes.
   std::uint64_t free_bytes{0};
 };
-
-namespace detail {
-
-/// True when `status` is hipSuccess. A failure clears the sticky error so
-/// later calls do not see it.
-[[nodiscard]] inline bool HipSucceeded(hipError_t status) {
-  if (status == hipSuccess)
-    return true;
-  (void)hipGetLastError();
-  return false;
-}
-
-/// The OS video-memory budget of the current device, read only on an integrated
-/// GPU, whose memory is system RAM. Any failure reads as no budget.
-[[nodiscard]] inline std::optional<platform::GpuLocalBudget>
-QueryDeviceLocalBudget(bool require_integrated = true) {
-  int device = 0;
-  int integrated = 0;
-  hipDeviceProp_t properties{};
-  if (!HipSucceeded(hipGetDevice(&device)) ||
-      !HipSucceeded(hipGetDeviceProperties(&properties, device)) ||
-      (require_integrated &&
-       (!HipSucceeded(hipDeviceGetAttribute(
-            &integrated, hipDeviceAttributeIntegrated, device)) ||
-        integrated != 1))) {
-    return std::nullopt;
-  }
-  const std::string_view gcn_arch_name(
-      properties.gcnArchName,
-      strnlen(properties.gcnArchName, sizeof(properties.gcnArchName)));
-  const auto node =
-      DxgiNodeFromMask(properties.luidDeviceNodeMask, gcn_arch_name);
-  if (!node.has_value())
-    return std::nullopt;
-  std::array<std::uint8_t, 8> luid{};
-  static_assert(sizeof(luid) == sizeof(properties.luid));
-  std::memcpy(luid.data(), properties.luid, luid.size());
-  return platform::QueryGpuLocalBudget(luid, *node);
-}
-
-}  // namespace detail
-
-/// Whether the current device is managed by an OS local-memory budget (WDDM).
-/// DXGI is queried through the platform leaf, so Linux reports false without
-/// any OS conditional in callers.
-[[nodiscard]] inline bool DeviceUsesWddmBudget() {
-  return detail::QueryDeviceLocalBudget(false).has_value();
-}
 
 /// Reads the memory a state-capacity check admits against, on the current
 /// device. Returns nullopt only when hipMemGetInfo fails, as the check did

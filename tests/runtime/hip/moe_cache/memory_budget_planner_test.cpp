@@ -174,6 +174,7 @@ void TestDeviceArenaCarveout() {
         .kv_reserved_bytes = context_kv,
         .scratch_bytes = 2 * kGiB,
         .reader_scratch_bytes = kGiB,
+        .continuation_cache_bytes = kGiB / 4,
         .safety_margin_bytes = 3 * kGiB,
         .wddm_available_bytes = wddm_available,
         .has_wddm_available = true,
@@ -213,7 +214,8 @@ void TestDeviceArenaCarveout() {
     auto tight_host = inputs;
     tight_host.host_available_bytes =
         plan.host_reserve_bytes + plan.staging_ring_bytes +
-        plan.reader_scratch_bytes + plan.ple_shelf_bytes - 1;
+        plan.reader_scratch_bytes + plan.continuation_cache_bytes +
+        plan.ple_shelf_bytes - 1;
     Check(!gufo::storage::PlanMemoryBudget(tight_host, &plan, &error),
           "device-arena plan rejects insufficient host RAM");
     Check(error.find("staging ring") != std::string::npos,

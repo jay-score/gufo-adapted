@@ -154,6 +154,8 @@ bool PlanMemoryBudget(const MemoryBudgetInputs& inputs, MemoryBudgetPlan* plan,
       std::size_t host_required = inputs.host_reserve_bytes;
       if (!Add(host_required, inputs.staging_ring_bytes, &host_required) ||
           !Add(host_required, inputs.reader_scratch_bytes, &host_required) ||
+          !Add(host_required, inputs.continuation_cache_bytes,
+               &host_required) ||
           !Add(host_required, inputs.ple_shelf_bytes, &host_required)) {
         if (error_msg != nullptr)
           *error_msg = "host reservations overflow the host size range";
