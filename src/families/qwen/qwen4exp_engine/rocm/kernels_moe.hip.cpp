@@ -114,20 +114,31 @@ __device__ __forceinline__ void RouterTopKToken(
   if (threadIdx.x == 0) {
     float sum = 0.0f;
     if (biased) {
-      for (std::uint32_t slot = 0; slot < k; ++slot)
-        sum += __expf(src[chosen[slot]] - max_logit);
-      sum = fmaxf(sum, 6.103515625e-5f);
       for (std::uint32_t slot = 0; slot < k; ++slot) {
-        ids[t * k + slot] = static_cast<std::int32_t>(chosen[slot]);
-        weights[t * k + slot] = __expf(src[chosen[slot]] - max_logit) / sum;
+        const unsigned index = chosen[slot];
+        if (index < n_experts)
+          sum += __expf(src[index] - max_logit);
+      }
+      sum = sum > 0.0F ? fmaxf(sum, 6.103515625e-5F) : 1.0F;
+      for (std::uint32_t slot = 0; slot < k; ++slot) {
+        const unsigned index = chosen[slot];
+        const bool valid = index < n_experts;
+        ids[t * k + slot] = valid ? static_cast<std::int32_t>(index) : -1;
+        weights[t * k + slot] =
+            valid ? __expf(src[index] - max_logit) / sum : 0.0F;
       }
     } else {
-      for (std::uint32_t slot = 0; slot < k; ++slot)
-        sum += chosen_p[slot];
-      sum = fmaxf(sum, 6.103515625e-5f);
       for (std::uint32_t slot = 0; slot < k; ++slot) {
-        ids[t * k + slot] = static_cast<std::int32_t>(chosen[slot]);
-        weights[t * k + slot] = chosen_p[slot] / sum;
+        const unsigned index = chosen[slot];
+        if (index < n_experts)
+          sum += chosen_p[slot];
+      }
+      sum = sum > 0.0F ? fmaxf(sum, 6.103515625e-5F) : 1.0F;
+      for (std::uint32_t slot = 0; slot < k; ++slot) {
+        const unsigned index = chosen[slot];
+        const bool valid = index < n_experts;
+        ids[t * k + slot] = valid ? static_cast<std::int32_t>(index) : -1;
+        weights[t * k + slot] = valid ? chosen_p[slot] / sum : 0.0F;
       }
     }
   }
@@ -745,8 +756,11 @@ __launch_bounds__(kThreads) __global__
                               blockIdx.x - gemm_blocks, probs, shared, chosen,
                               chosen_p);
   __syncthreads();
-  if (counts != nullptr && threadIdx.x < top_k)
-    atomicAdd(counts + chosen[threadIdx.x], 1u);
+  if (counts != nullptr && threadIdx.x < top_k) {
+    const unsigned index = chosen[threadIdx.x];
+    if (index < n_experts)
+      atomicAdd(counts + index, 1u);
+  }
   if (threadIdx.x == 0 &&
       __hip_atomic_fetch_add(&st->exited, 1u, __ATOMIC_ACQ_REL,
                              __HIP_MEMORY_SCOPE_AGENT) == tokens - 1) {

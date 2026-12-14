@@ -287,6 +287,64 @@ void CheckRouter(int tokens, int experts, int used, int pattern) {
   (void)hipFree(d_ids);
 }
 
+// NaN logits must leave the -1 id sentinel and finite zero weights without
+// dereferencing the invalid selection, including with a residence bonus.
+void CheckRouterNaN() {
+  namespace q = gufo::models::qwen4exp::rocm;
+  constexpr int kTokens = 3;
+  constexpr int kExperts = 512;
+  constexpr int kUsed = 10;
+  const int stride = kExperts + 1;
+  const std::size_t count = static_cast<std::size_t>(kTokens) * kUsed;
+  std::vector<float> logits(static_cast<std::size_t>(kTokens) * stride,
+                            std::numeric_limits<float>::quiet_NaN());
+  std::vector<std::int32_t> residency(kExperts, -1);
+  for (int e = 0; e < kExperts; e += 3)
+    residency[static_cast<std::size_t>(e)] = e / 3;
+  float* d_logits = nullptr;
+  float* d_weights = nullptr;
+  std::int32_t* d_ids = nullptr;
+  std::int32_t* d_residency = nullptr;
+  CheckHip(hipMalloc(&d_logits, logits.size() * sizeof(float)),
+           "NaN router logits");
+  CheckHip(hipMalloc(&d_weights, count * sizeof(float)), "NaN router weights");
+  CheckHip(hipMalloc(&d_ids, count * sizeof(std::int32_t)), "NaN router ids");
+  CheckHip(hipMalloc(&d_residency, residency.size() * sizeof(std::int32_t)),
+           "NaN router residency");
+  CheckHip(hipMemcpy(d_logits, logits.data(), logits.size() * sizeof(float),
+                     hipMemcpyHostToDevice),
+           "upload NaN logits");
+  CheckHip(
+      hipMemcpy(d_residency, residency.data(),
+                residency.size() * sizeof(std::int32_t), hipMemcpyHostToDevice),
+      "upload NaN residency");
+  const std::int32_t* residency_ptrs[] = {nullptr, d_residency, d_residency};
+  const float bonuses[] = {0.0F, 0.0F, 0.25F};
+  const std::uint32_t cores[] = {0, 0, 2};
+  for (int config = 0; config < 3; ++config) {
+    q::RouterTopK(d_logits, stride, d_ids, d_weights, kTokens, kExperts, kUsed,
+                  nullptr, residency_ptrs[config], bonuses[config],
+                  cores[config]);
+    CheckHip(hipDeviceSynchronize(), "NaN router");
+    std::vector<float> weights(count);
+    std::vector<std::int32_t> ids(count);
+    CheckHip(hipMemcpy(weights.data(), d_weights, count * sizeof(float),
+                       hipMemcpyDeviceToHost),
+             "download NaN router weights");
+    CheckHip(hipMemcpy(ids.data(), d_ids, count * sizeof(std::int32_t),
+                       hipMemcpyDeviceToHost),
+             "download NaN router ids");
+    for (std::size_t i = 0; i < count; ++i) {
+      if (ids[i] != -1 || weights[i] != 0.0F || !std::isfinite(weights[i]))
+        throw std::runtime_error("NaN router did not yield -1 and zero weight");
+    }
+  }
+  (void)hipFree(d_residency);
+  (void)hipFree(d_ids);
+  (void)hipFree(d_weights);
+  (void)hipFree(d_logits);
+}
+
 /// A decode pass's router as one launch (RouterFusedKernel) against SmallGemm
 /// and RouterTopK: every logit, id and weight byte, twice on the same counters.
 template<typename Weight>
@@ -394,7 +452,8 @@ int main() {
     CheckRouter(17, 513, 32, 0);
     CheckRouter(17, 1024, 32, 1);
     CheckRouter(17, 1024, 1, 3);
-    std::cout << "Router softmax, ties, guards and replay: passed\n";
+    CheckRouterNaN();
+    std::cout << "Router softmax, ties, NaN guards and replay: passed\n";
     bool ok = true;
     for (int n_tokens : {37, 512, 2048}) {
       const auto ids = MakeIds(n_tokens, 0x1234ABCDU + n_tokens);

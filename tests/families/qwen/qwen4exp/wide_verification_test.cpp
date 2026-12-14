@@ -26,6 +26,7 @@
 
 #include "src/families/qwen/qwen4exp_engine/rocm/device_model.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
+#include "src/families/qwen/qwen4exp_engine/rocm/executor_internal.hpp"
 #include "src/families/qwen/qwen4exp_engine/weight_source.hpp"
 #include "src/families/qwen/qwen4exp_model/config.hpp"
 #include "src/families/qwen/qwen4exp_model/model_traits.hpp"
@@ -70,6 +71,10 @@ struct DeviceModelTestAccess {
   static void PutHalf(std::uint8_t* dst, float value) {
     const auto h = static_cast<_Float16>(value);
     std::memcpy(dst, &h, 2);
+  }
+
+  static DeviceLayer& MutableLayer(DeviceModel& model, std::size_t index) {
+    return model.layers_[index];
   }
 
   DeviceTensor Make(GgmlType type, std::uint32_t rows, std::uint32_t cols,
@@ -328,6 +333,72 @@ struct ExecutorTestAccess {
                                error);
     RequireIdle(exec);
   }
+  static void CheckStreamedChunks(Executor& exec, std::uint32_t rows) {
+    const auto fail = [](const char* what) { throw std::runtime_error(what); };
+    const auto& c = exec.config();
+    const std::uint32_t used = c.num_experts_used;
+    const std::uint32_t hidden = c.hidden_size;
+    const std::uint32_t experts = c.num_experts;
+    std::vector<std::int32_t> ids(static_cast<std::size_t>(rows) * used);
+    for (std::uint32_t row = 0; row < rows; ++row)
+      for (std::uint32_t slot = 0; slot < used; ++slot)
+        ids[static_cast<std::size_t>(row) * used + slot] =
+            static_cast<std::int32_t>(slot);
+    std::vector<float> weights(ids.size(), 0.1F);
+    std::vector<float> input(static_cast<std::size_t>(rows) * hidden);
+    for (std::size_t i = 0; i < input.size(); ++i)
+      input[i] = 0.1F * std::sin(static_cast<float>(i) * 0.013F);
+    std::vector<std::uint32_t> poison(
+        static_cast<std::size_t>(rows) * used * hidden, 0x7fc00000U);
+    const auto prepare = [&] {
+      if (hipMemcpy(exec.s_.down_e, poison.data(), poison.size() * 4,
+                    hipMemcpyHostToDevice) != hipSuccess ||
+          hipMemcpy(exec.s_.mixed, input.data(), input.size() * 4,
+                    hipMemcpyHostToDevice) != hipSuccess ||
+          hipMemcpy(exec.s_.ids, ids.data(), ids.size() * 4,
+                    hipMemcpyHostToDevice) != hipSuccess ||
+          hipMemcpy(exec.s_.weights, weights.data(), weights.size() * 4,
+                    hipMemcpyHostToDevice) != hipSuccess ||
+          hipMemset(exec.s_.router, 0, std::size_t{rows} * (experts + 1) * 4) !=
+              hipSuccess ||
+          hipMemset(exec.s_.shexp_out, 0, std::size_t{rows} * hidden * 4) !=
+              hipSuccess ||
+          hipMemset(exec.s_.block_out, 0, std::size_t{rows} * hidden * 4) !=
+              hipSuccess)
+        fail("streamed chunk fixture upload");
+    };
+    const auto read = [&](std::vector<float>& out) {
+      out.resize(static_cast<std::size_t>(rows) * hidden);
+      if (hipStreamSynchronize(exec.stream_) != hipSuccess ||
+          hipMemcpy(out.data(), exec.s_.block_out, out.size() * 4,
+                    hipMemcpyDeviceToHost) != hipSuccess)
+        fail("streamed chunk download");
+    };
+    PrefillPhase phase(true);
+    std::string error;
+    prepare();
+    if (!exec.StreamedMoeRows(exec.Layer(0), exec.s_.mixed, exec.s_.block_out,
+                              rows, &error, rows, {}, false))
+      fail(error.c_str());
+    std::vector<float> expected;
+    read(expected);
+    prepare();
+    if (!exec.StreamedMoeRows(exec.Layer(0), exec.s_.mixed, exec.s_.block_out,
+                              rows, &error, 0, {}, true))
+      fail(error.c_str());
+    if (exec.moe_pending_)
+      fail("multi-chunk streamed MoE armed a deferred epilogue");
+    std::vector<float> actual;
+    read(actual);
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+      if (!std::isfinite(expected[i]) || !std::isfinite(actual[i]) ||
+          std::abs(actual[i] - expected[i]) >
+              0.02F +
+                  0.02F * std::max(std::abs(expected[i]), std::abs(actual[i])))
+        fail("streamed multi-chunk MoE differs from single-chunk reference");
+    }
+  }
+
   static void CheckMoeCapture(const Executor& exec, std::uint32_t rows,
                               bool throw_in_capture = false) {
     std::string error;
@@ -1128,6 +1199,74 @@ void CheckQ6KUploadAndExecution() {
   std::cout << "Q6_K PLE upload and Q6_K gate/up/down execution: ok\n";
 }
 
+// F16 WMMA experts with 15 cache slots force one-row compute chunks even
+// under PrefillPhase; NaN-filled down_e exposes any chunk-stride gap.
+void StreamedChunkChecks(rocm::DeviceModel& model, qfn::NgramTable* ngram,
+                         const qfn::Config& c) {
+  TemporaryDirectory temp("qfn-streamed-chunks");
+  auto& layer = rocm::DeviceModelTestAccess::MutableLayer(model, 0);
+  const auto source_for = [&](const rocm::DeviceTensor& tensor,
+                              const char* name) {
+    std::size_t bytes = 0;
+    if (tensor.type == gufo::core::GgmlType::kQ4_K)
+      bytes =
+          std::size_t{tensor.experts} * tensor.rows * (tensor.cols / 256) * 144;
+    else if (tensor.type == gufo::core::GgmlType::kQ5_1)
+      bytes =
+          std::size_t{tensor.experts} * tensor.rows * (tensor.cols / 32) * 24;
+    else
+      throw std::runtime_error("unexpected streamed chunk weight type");
+    std::vector<std::uint8_t> host(bytes);
+    if (hipMemcpy(host.data(), tensor.data, bytes, hipMemcpyDeviceToHost) !=
+        hipSuccess)
+      throw std::runtime_error("streamed chunk weight download");
+    const auto path = temp.path() / name;
+    std::ofstream out(path, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(host.data()),
+              static_cast<std::streamsize>(host.size()));
+    if (!out)
+      throw std::runtime_error("streamed chunk weight write");
+    return gufo::storage::StreamedExpertSource{path, 0, bytes / tensor.experts};
+  };
+  layer.expert_sources[0] = source_for(layer.ffn_gate_exps, "gate.bin");
+  layer.expert_sources[1] = source_for(layer.ffn_up_exps, "up.bin");
+  layer.expert_sources[2] = source_for(layer.ffn_down_exps, "down.bin");
+  layer.experts_streamed = true;
+  struct RestoreLayer {
+    rocm::DeviceLayer& layer;
+    ~RestoreLayer() {
+      layer.experts_streamed = false;
+      layer.expert_sources = {};
+    }
+  } restore{layer};
+  std::string error;
+  auto exec = rocm::Executor::Create(
+      model, ngram,
+      {.ops =
+           &gufo::models::qwen4exp::rocm::testing::OpsForHidden(c.hidden_size),
+       .max_batch = 128U,
+       .max_logit_rows = 8,
+       .max_speculative = 8,
+       .streamed_experts = true},
+      &error);
+  if (!exec)
+    Throw("streamed chunk executor", error);
+  std::size_t bytes_per_slot = 0;
+  for (const auto& source : layer.expert_sources)
+    bytes_per_slot += source.expert_bytes;
+  const std::size_t budget = 3 * 4096 + 15 * bytes_per_slot;
+  if (!exec->EnableExpertCache(
+          budget, nullptr, 0.0F,
+          gufo::storage::ExpertCacheManager::VictimPolicy::kLru, &error))
+    Throw("streamed chunk cache", error);
+  if (exec->ExpertCacheSlots() != 15)
+    throw std::runtime_error("streamed chunk cache did not get 15 slots");
+  for (const std::uint32_t rows : {8U, 128U}) {
+    rocm::ExecutorTestAccess::CheckStreamedChunks(*exec, rows);
+    std::cout << "streamed MoE chunks: " << rows << " rows passed\n";
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1174,6 +1313,8 @@ int main(int argc, char** argv) {
     gufo::platform::CloseFile(file);
     if (!ngram)
       Throw("n-gram table", error);
+    if (!focused)
+      StreamedChunkChecks(*model, ngram.get(), config);
     // A whole 2,030-token prompt in one pass needs the wide scratch. The
     // focused graph regression needs only short prompts around a small budget.
     auto exec = Executor::Create(

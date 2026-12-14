@@ -222,6 +222,7 @@ bool Executor::StreamedMoeRows(const DeviceLayer& layer, const float* x,
   }
 
   std::vector<std::uint32_t> route_windows;
+  bool single_chunk_execution = rows == 0;
   for (std::uint32_t first = 0; first < rows;) {
     const std::uint32_t available =
         expert_cache_->demand_slots_available(layer.layer_index);
@@ -344,7 +345,13 @@ bool Executor::StreamedMoeRows(const DeviceLayer& layer, const float* x,
       const std::uint32_t count =
           std::min({rows_per_compute_group, rows_to_group_end,
                     rows_per_window - offset});
+      const bool single_chunk_batch =
+          first == 0 && offset == 0 && count == rows;
+      if (single_chunk_batch)
+        single_chunk_execution = true;
       const std::size_t chunk_id_count = static_cast<std::size_t>(count) * used;
+      const std::size_t row_offset =
+          static_cast<std::size_t>(first + offset) * c.hidden_size;
       UseScratch(RowScratch(base, first + offset));
       ok = Check(hipMemcpyAsync(
                      s_.ids,
@@ -352,13 +359,18 @@ bool Executor::StreamedMoeRows(const DeviceLayer& layer, const float* x,
                      chunk_id_count * sizeof(std::int32_t),
                      hipMemcpyHostToDevice, stream_),
                  "expert slot IDs upload", error_msg) &&
-           MoeExperts(
-               resident_layer,
-               x + static_cast<std::size_t>(first + offset) * c.hidden_size,
-               out + static_cast<std::size_t>(first + offset) * c.hidden_size,
-               count, error_msg, true, true);
+           MoeExperts(resident_layer, x + row_offset, out + row_offset, count,
+                      error_msg, true, true);
       if (!ok)
         break;
+      // RowScratch advances down_e with the F32 row stride, while F16 WMMA
+      // writes __half rows. The two layouts agree only within the scratch
+      // view that wrote them, so multi-chunk execution consumes each chunk
+      // here instead of joining chunks in base.down_e for a deferred epilogue.
+      if (!single_chunk_batch)
+        MoeEpilogueRows(out + row_offset, count,
+                        WmmaExperts(resident_layer, count),
+                        /*allow_defer=*/false);
       offset += count;
     }
     UseScratch(base);
@@ -380,7 +392,9 @@ bool Executor::StreamedMoeRows(const DeviceLayer& layer, const float* x,
     first += rows_per_window;
   }
   UseScratch(base);
-  MoeEpilogueRows(out, rows, WmmaExperts(resident_layer, rows), defer_epilogue);
+  if (single_chunk_execution)
+    MoeEpilogueRows(out, rows, WmmaExperts(resident_layer, rows),
+                    defer_epilogue);
   if (!WriteRouteTrace(
           layer.layer_index, prefill_phase, rows, used,
           std::span<const std::int32_t>(expert_ids_host_, id_count),
