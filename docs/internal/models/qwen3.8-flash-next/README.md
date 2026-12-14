@@ -239,7 +239,10 @@ gufo serve llm --model flash-next-q4 --speculative mtp --mtp-model "$MTP" \
 ```
 
 `--cache-slot-profile`, `--cache-router-bonus` and `--cache-prior-bias` size
-and steer the cache. `--shadow-prefetch-streak N` prefetches experts that the
+and steer the cache. `--cache-arena-mode auto|host|device` selects mapped host
+slots (`host`), VRAM slots fed through a pinned staging ring (`device`), or the
+platform default (`auto`: `device` under Windows WDDM and `host` on Linux/GTT).
+`--shadow-prefetch-streak N` prefetches experts that the
 residency bonus suppressed and that recur across N verification rows; 0
 disables it. `--shadow-prefetch-max-rank N` limits it to the first N unbiased
 router ranks, 1 by default. Prefetch needs both a memory budget and speculation.

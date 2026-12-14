@@ -67,6 +67,7 @@ void CheckAccepted() {
   options.emplace("--prefetch-layers-ahead", std::int64_t{4});
   options.emplace("--ple-shelf-mib", std::int64_t{0});
   options.emplace("--mtp-verify-acceptance-floor", 0.5);
+  options.emplace("--cache-arena-mode", std::string{"device"});
   const auto parsed = Parse(std::move(options));
   Require(parsed.has_value(), "parser rejected valid options");
   Require(parsed->memory_budget_gb == 36.0, "memory budget did not survive");
@@ -83,6 +84,8 @@ void CheckAccepted() {
   Require(parsed->ple_shelf_bytes == 0, "zero PLE shelf was not preserved");
   Require(parsed->mtp_verify_acceptance_floor == 0.5F,
           "acceptance floor did not survive");
+  Require(parsed->cache_arena_mode == gufo::storage::ArenaMode::kDevice,
+          "cache arena mode did not survive");
 }
 
 }  // namespace
@@ -113,6 +116,7 @@ int main() {
                   std::int64_t{std::numeric_limits<std::int64_t>::max()});
     CheckRejected("--mtp-verify-acceptance-floor", 2.0);
     CheckRejected("--cache-policy", std::string{"random"});
+    CheckRejected("--cache-arena-mode", std::string{"vram"});
     return 0;
   } catch (const std::exception& error) {
     std::fprintf(stderr, "qwen4exp_runner_options_test: %s\n", error.what());

@@ -30,6 +30,7 @@
 #include "src/families/qwen/text/tokenizer.hpp"
 #include "src/families/qwen/vision/encoder.hpp"
 #include "src/families/qwen/vision/prompt.hpp"
+#include "src/runtime/hip/moe_cache/arena_mode.hpp"
 
 namespace gufo::hip {
 class DeviceLoraModel;
@@ -81,6 +82,8 @@ struct ModelOptions {
   /// Per-layer expert-cache slots: uniform, skewed, or a JSON profile path.
   /// `skewed` is scaled to the budget-derived slot total.
   std::string cache_slot_profile{"skewed"};
+  /// Expert slot arena backend: auto, host-mapped, or device memory.
+  storage::ArenaMode cache_arena_mode{storage::ArenaMode::kAuto};
   /// Raw-logit residency bonus for router selection (default off).
   float cache_router_bonus{0.0F};
   /// Keep this many highest-logit experts unbiased by the residency bonus.

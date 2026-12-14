@@ -22,6 +22,8 @@ struct MemoryBudgetInputs {
   bool has_host_available{false};
   std::size_t host_reserve_bytes{0};
   std::size_t routed_expert_bytes{0};
+  bool expert_cache_in_device_memory{false};
+  std::size_t staging_ring_bytes{0};
 };
 
 struct MemoryBudgetPlan {
@@ -45,6 +47,8 @@ struct MemoryBudgetPlan {
   std::size_t routed_expert_bytes{0};
   std::size_t available_for_experts_bytes{0};
   std::size_t expert_cache_bytes{0};
+  bool expert_cache_in_device_memory{false};
+  std::size_t staging_ring_bytes{0};
   bool fits_fixed{false};
 
   [[nodiscard]] std::string Format() const;

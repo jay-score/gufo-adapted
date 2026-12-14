@@ -219,6 +219,20 @@
       "help": "Per-layer expert-cache slots: uniform, skewed, or a JSON profile path (default: skewed)"
     },
     {
+      "name": "--cache-arena-mode",
+      "type": "string",
+      "commands": [
+        "serve",
+        "bench",
+        "prompt",
+        "chat"
+      ],
+      "providers": [
+        "flash-next-q4"
+      ],
+      "help": "Expert-cache slot arena backend: auto, host, or device (default: auto)"
+    },
+    {
       "name": "--cache-router-bonus",
       "type": "number",
       "commands": [

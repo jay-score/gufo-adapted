@@ -417,10 +417,18 @@ std::shared_ptr<Model> Model::Load(
         m->device_->backbone_bytes() +
         (m->vision_ ? m->vision_->ResidentBytes() : 0);
     const std::size_t scratch_bytes = m->executor_->ScratchBytes();
+    const auto arena_mode = storage::ResolveArenaMode(options.cache_arena_mode);
+    const bool expert_cache_in_device_memory =
+        arena_mode == storage::ArenaMode::kDevice;
     std::size_t reader_scratch_bytes = 0;
+    std::size_t staging_ring_bytes = 0;
     try {
-      reader_scratch_bytes = storage::ExpertCacheManager::SharedScratchBytes(
-          m->device_->StreamedLayerSpecs());
+      const auto streamed_specs = m->device_->StreamedLayerSpecs();
+      reader_scratch_bytes =
+          storage::ExpertCacheManager::SharedScratchBytes(streamed_specs);
+      if (expert_cache_in_device_memory)
+        staging_ring_bytes =
+            storage::ExpertCacheManager::StagingRingBytes(streamed_specs);
     } catch (const std::exception& error) {
       AssignError(error_msg, error.what());
       return nullptr;
@@ -461,7 +469,11 @@ std::shared_ptr<Model> Model::Load(
                                      kSnapshotStagingReserveBytes) +
             drafter_host_bytes,
         .routed_expert_bytes = m->device_->routed_expert_bytes(),
+        .expert_cache_in_device_memory = expert_cache_in_device_memory,
+        .staging_ring_bytes = staging_ring_bytes,
     };
+    std::clog << "arena_mode=" << storage::ArenaModeName(arena_mode)
+              << " staging_ring_bytes=" << staging_ring_bytes << '\n';
     storage::MemoryBudgetPlan plan;
     if (!storage::PlanMemoryBudget(inputs, &plan, error_msg))
       return nullptr;
@@ -500,7 +512,7 @@ std::shared_ptr<Model> Model::Load(
             options.cache_prior_bias, *cache_policy, error_msg,
             std::span<const std::uint32_t>(exec.cache_slot_profile),
             options.cache_slot_profile == "skewed",
-            options.traits->slot_marginal_curves()))
+            options.traits->slot_marginal_curves(), arena_mode))
       return nullptr;
   }
   if (m->ssd_stats_ != nullptr) {

@@ -82,6 +82,12 @@ bool ValidateModelOptions(const ModelOptions& options, std::string* error_msg) {
     AssignError(error_msg, "cache policy must be lru, hotness, or decayed");
     return false;
   }
+  if (options.cache_arena_mode != storage::ArenaMode::kAuto &&
+      options.cache_arena_mode != storage::ArenaMode::kHostMapped &&
+      options.cache_arena_mode != storage::ArenaMode::kDevice) {
+    AssignError(error_msg, "cache arena mode must be auto, host, or device");
+    return false;
+  }
   return true;
 }
 
@@ -130,6 +136,14 @@ std::optional<ModelOptions> ParseModelOptions(
           ext::FindOption<std::string>(parsed, "--cache-slot-profile");
       value != nullptr) {
     options.cache_slot_profile = *value;
+  }
+  if (const auto* value =
+          ext::FindOption<std::string>(parsed, "--cache-arena-mode");
+      value != nullptr) {
+    const auto mode = storage::ParseArenaMode(*value);
+    if (!mode.has_value())
+      return fail("--cache-arena-mode must be auto, host, or device");
+    options.cache_arena_mode = *mode;
   }
   if (const auto* value =
           ext::FindOption<double>(parsed, "--cache-router-bonus");

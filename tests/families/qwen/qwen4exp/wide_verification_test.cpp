@@ -333,7 +333,8 @@ struct ExecutorTestAccess {
                                error);
     RequireIdle(exec);
   }
-  static void CheckStreamedChunks(Executor& exec, std::uint32_t rows) {
+  static std::vector<float> CheckStreamedChunks(Executor& exec,
+                                                std::uint32_t rows) {
     const auto fail = [](const char* what) { throw std::runtime_error(what); };
     const auto& c = exec.config();
     const std::uint32_t used = c.num_experts_used;
@@ -397,6 +398,7 @@ struct ExecutorTestAccess {
                   0.02F * std::max(std::abs(expected[i]), std::abs(actual[i])))
         fail("streamed multi-chunk MoE differs from single-chunk reference");
     }
+    return actual;
   }
 
   static void CheckMoeCapture(const Executor& exec, std::uint32_t rows,
@@ -1240,30 +1242,51 @@ void StreamedChunkChecks(rocm::DeviceModel& model, qfn::NgramTable* ngram,
     }
   } restore{layer};
   std::string error;
-  auto exec = rocm::Executor::Create(
-      model, ngram,
-      {.ops =
-           &gufo::models::qwen4exp::rocm::testing::OpsForHidden(c.hidden_size),
-       .max_batch = 128U,
-       .max_logit_rows = 8,
-       .max_speculative = 8,
-       .streamed_experts = true},
-      &error);
-  if (!exec)
-    Throw("streamed chunk executor", error);
   std::size_t bytes_per_slot = 0;
   for (const auto& source : layer.expert_sources)
     bytes_per_slot += source.expert_bytes;
   const std::size_t budget = 3 * 4096 + 15 * bytes_per_slot;
-  if (!exec->EnableExpertCache(
-          budget, nullptr, 0.0F,
-          gufo::storage::ExpertCacheManager::VictimPolicy::kLru, &error))
-    Throw("streamed chunk cache", error);
-  if (exec->ExpertCacheSlots() != 15)
-    throw std::runtime_error("streamed chunk cache did not get 15 slots");
-  for (const std::uint32_t rows : {8U, 128U}) {
-    rocm::ExecutorTestAccess::CheckStreamedChunks(*exec, rows);
-    std::cout << "streamed MoE chunks: " << rows << " rows passed\n";
+  std::vector<std::vector<float>> host_outputs;
+  for (const auto mode : {gufo::storage::ArenaMode::kHostMapped,
+                          gufo::storage::ArenaMode::kDevice}) {
+    auto exec = rocm::Executor::Create(
+        model, ngram,
+        {.ops = &gufo::models::qwen4exp::rocm::testing::OpsForHidden(
+             c.hidden_size),
+         .max_batch = 128U,
+         .max_logit_rows = 8,
+         .max_speculative = 8,
+         .streamed_experts = true},
+        &error);
+    if (!exec)
+      Throw("streamed chunk executor", error);
+    if (!exec->EnableExpertCache(
+            budget, nullptr, 0.0F,
+            gufo::storage::ExpertCacheManager::VictimPolicy::kLru, &error, {},
+            false, {}, mode))
+      Throw("streamed chunk cache", error);
+    if (exec->ExpertCacheSlots() != 15)
+      throw std::runtime_error("streamed chunk cache did not get 15 slots");
+    std::size_t row_index = 0;
+    for (const std::uint32_t rows : {8U, 128U}) {
+      auto output = rocm::ExecutorTestAccess::CheckStreamedChunks(*exec, rows);
+      if (mode == gufo::storage::ArenaMode::kHostMapped) {
+        host_outputs.push_back(output);
+      } else {
+        const auto& expected = host_outputs[row_index];
+        for (std::size_t i = 0; i < expected.size(); ++i) {
+          if (!std::isfinite(output[i]) ||
+              std::abs(output[i] - expected[i]) >
+                  0.02F + 0.02F * std::max(std::abs(output[i]),
+                                           std::abs(expected[i])))
+            throw std::runtime_error(
+                "device arena output differs from host-mapped output");
+        }
+      }
+      std::cout << "streamed MoE chunks: " << rows << " rows "
+                << gufo::storage::ArenaModeName(mode) << " passed\n";
+      ++row_index;
+    }
   }
 }
 

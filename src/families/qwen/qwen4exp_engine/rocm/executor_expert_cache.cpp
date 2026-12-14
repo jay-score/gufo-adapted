@@ -9,7 +9,8 @@ bool Executor::EnableExpertCache(
     gufo::storage::ExpertCacheManager::VictimPolicy victim_policy,
     std::string* error_msg, std::span<const std::uint32_t> slot_profile,
     bool scale_slot_profile,
-    std::span<const gufo::storage::SlotMarginalCurve> demand_curves) {
+    std::span<const gufo::storage::SlotMarginalCurve> demand_curves,
+    gufo::storage::ArenaMode arena_mode) {
   if (expert_cache_ != nullptr || budget_bytes == 0) {
     AssignError(error_msg, "expert cache is already enabled or has no budget");
     return false;
@@ -42,9 +43,9 @@ bool Executor::EnableExpertCache(
                  &expert_slot_ids_host_,
                  expert_ids_capacity_ * sizeof(std::int32_t)),
              "pinned expert slot IDs", error_msg) ||
-      !Check(host_allocations_.Allocate(&expert_id_to_slot_host_,
-                                        map_count * sizeof(std::int32_t),
-                                        hipHostMallocMapped),
+      !Check(host_allocations_.Allocate(
+                 &expert_id_to_slot_host_, map_count * sizeof(std::int32_t),
+                 hipHostMallocMapped | hipHostMallocCoherent),
              "mapped expert indirection table", error_msg) ||
       !Check(hipHostGetDevicePointer(
                  reinterpret_cast<void**>(&expert_id_to_slot_device_),
@@ -59,7 +60,7 @@ bool Executor::EnableExpertCache(
       specs, budget_bytes, config().num_experts_used, config().num_experts,
       std::span<std::int32_t>(expert_id_to_slot_host_, map_count), error_msg,
       stats, cache_prior_bias, victim_policy, 1024, slot_profile,
-      scale_slot_profile, demand_curves);
+      scale_slot_profile, demand_curves, arena_mode);
   if (expert_cache_ == nullptr)
     return false;
   streamed_layers_ = layers;

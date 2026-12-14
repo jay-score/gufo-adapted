@@ -49,15 +49,16 @@ namespace detail {
 /// The OS video-memory budget of the current device, read only on an integrated
 /// GPU, whose memory is system RAM. Any failure reads as no budget.
 [[nodiscard]] inline std::optional<platform::GpuLocalBudget>
-QueryDeviceLocalBudget() {
+QueryDeviceLocalBudget(bool require_integrated = true) {
   int device = 0;
   int integrated = 0;
   hipDeviceProp_t properties{};
   if (!HipSucceeded(hipGetDevice(&device)) ||
-      !HipSucceeded(hipDeviceGetAttribute(
-          &integrated, hipDeviceAttributeIntegrated, device)) ||
-      integrated != 1 ||
-      !HipSucceeded(hipGetDeviceProperties(&properties, device))) {
+      !HipSucceeded(hipGetDeviceProperties(&properties, device)) ||
+      (require_integrated &&
+       (!HipSucceeded(hipDeviceGetAttribute(
+            &integrated, hipDeviceAttributeIntegrated, device)) ||
+        integrated != 1))) {
     return std::nullopt;
   }
   const std::string_view gcn_arch_name(
@@ -74,6 +75,13 @@ QueryDeviceLocalBudget() {
 }
 
 }  // namespace detail
+
+/// Whether the current device is managed by an OS local-memory budget (WDDM).
+/// DXGI is queried through the platform leaf, so Linux reports false without
+/// any OS conditional in callers.
+[[nodiscard]] inline bool DeviceUsesWddmBudget() {
+  return detail::QueryDeviceLocalBudget(false).has_value();
+}
 
 /// Reads the memory a state-capacity check admits against, on the current
 /// device. Returns nullopt only when hipMemGetInfo fails, as the check did

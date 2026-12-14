@@ -14,6 +14,7 @@
 #include <string_view>
 #include <vector>
 
+#include "src/runtime/hip/moe_cache/arena_mode.hpp"
 #include "src/runtime/hip/moe_cache/cache_policy.hpp"
 
 namespace gufo::storage {
@@ -98,7 +99,8 @@ public:
       std::uint32_t hotness_decay_tokens = 1024,
       std::span<const std::uint32_t> slot_profile = {},
       bool scale_slot_profile = false,
-      std::span<const SlotMarginalCurve> demand_curves = {});
+      std::span<const SlotMarginalCurve> demand_curves = {},
+      ArenaMode arena_mode = ArenaMode::kAuto);
 
   /// Scales a non-uniform slot profile to exactly `total_slots` while keeping
   /// the floor and `cap`. With a per-layer `demand_curves` table the allocation
@@ -147,6 +149,8 @@ public:
       std::uint32_t layer) const noexcept;
   [[nodiscard]] std::size_t allocated_bytes() const noexcept;
   [[nodiscard]] static std::size_t SharedScratchBytes(
+      std::span<const StreamedLayerSpec> layers);
+  [[nodiscard]] static std::size_t StagingRingBytes(
       std::span<const StreamedLayerSpec> layers);
   [[nodiscard]] bool Prewarm(WarmupResult* result,
                              std::string* error_msg = nullptr);

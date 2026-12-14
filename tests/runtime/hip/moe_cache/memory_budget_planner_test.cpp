@@ -161,6 +161,66 @@ void TestHostHeadroom() {
         "no host sample leaves the budgeted expert cache unchanged");
 }
 
+void TestDeviceArenaCarveout() {
+  const std::size_t wddm_available =
+      static_cast<std::size_t>(42.882 * static_cast<double>(kGiB));
+  const std::size_t host_available =
+      static_cast<std::size_t>(6.517 * static_cast<double>(kGiB));
+  for (const std::size_t context_kv : {4 * kGiB, 8 * kGiB}) {
+    gufo::storage::MemoryBudgetInputs inputs{
+        .budget_gb = 64.0,
+        .backbone_bytes = 5 * kGiB,
+        .ple_shelf_bytes = kGiB / 2,
+        .kv_reserved_bytes = context_kv,
+        .scratch_bytes = 2 * kGiB,
+        .reader_scratch_bytes = kGiB,
+        .safety_margin_bytes = 3 * kGiB,
+        .wddm_available_bytes = wddm_available,
+        .has_wddm_available = true,
+        .host_available_bytes = host_available,
+        .has_host_available = true,
+        .host_reserve_bytes = 4 * kGiB,
+        .routed_expert_bytes = 48 * kGiB,
+        .expert_cache_in_device_memory = false,
+    };
+    gufo::storage::MemoryBudgetPlan plan;
+    std::string error;
+    Check(gufo::storage::PlanMemoryBudget(inputs, &plan, &error),
+          "host-mapped carve-out plan should succeed");
+    const std::size_t host_capacity = plan.expert_cache_bytes;
+
+    inputs.expert_cache_in_device_memory = true;
+    inputs.staging_ring_bytes = 64 * 1024 * 1024;
+    Check(gufo::storage::PlanMemoryBudget(inputs, &plan, &error),
+          "device-arena carve-out plan should succeed");
+    Check(plan.expert_cache_in_device_memory &&
+              plan.staging_ring_bytes == 64 * 1024 * 1024 &&
+              plan.Format().find("expert cache arena:     device") !=
+                  std::string::npos,
+          "device-arena plan reports its arena and staging ring");
+    Check(plan.expert_cache_bytes > host_capacity,
+          "device arenas unlock WDDM headroom beyond the host expert limit");
+    Check(plan.available_for_experts_bytes <= plan.wddm_expert_limit_bytes &&
+              plan.expert_cache_bytes <= plan.available_for_experts_bytes,
+          "device arenas remain bounded by the WDDM expert limit");
+    Check(plan.fixed_bytes ==
+              plan.backbone_bytes + plan.drafter_bytes + plan.ple_shelf_bytes +
+                  plan.kv_reserved_bytes + plan.scratch_bytes +
+                  plan.reader_scratch_bytes + plan.continuation_cache_bytes +
+                  plan.safety_margin_bytes + plan.staging_ring_bytes,
+          "staging ring is included in the fixed total");
+
+    auto tight_host = inputs;
+    tight_host.host_available_bytes =
+        plan.host_reserve_bytes + plan.staging_ring_bytes +
+        plan.reader_scratch_bytes + plan.ple_shelf_bytes - 1;
+    Check(!gufo::storage::PlanMemoryBudget(tight_host, &plan, &error),
+          "device-arena plan rejects insufficient host RAM");
+    Check(error.find("staging ring") != std::string::npos,
+          "host shortfall error names the staging ring");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -168,6 +228,7 @@ int main() {
   TestBudgetUnderflowAndInputs();
   TestWddmAndAuxiliaryReservations();
   TestHostHeadroom();
+  TestDeviceArenaCarveout();
   if (failures != 0) {
     std::cerr << failures << " memory budget planner check(s) failed\n";
     return 1;

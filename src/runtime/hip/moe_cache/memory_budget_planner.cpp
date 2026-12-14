@@ -51,6 +51,9 @@ std::string MemoryBudgetPlan::Format() const {
     out << "not reported\n";
   out << "  host reserve:           " << GiB(host_reserve_bytes) << '\n'
       << "  host expert limit:      " << GiB(host_expert_limit_bytes) << '\n'
+      << "  expert cache arena:     "
+      << (expert_cache_in_device_memory ? "device" : "host") << '\n'
+      << "  staging ring:           " << GiB(staging_ring_bytes) << " GiB\n"
       << "  fixed total:            " << GiB(fixed_bytes) << '\n'
       << "  available for experts:  " << GiB(available_for_experts_bytes)
       << '\n'
@@ -101,6 +104,8 @@ bool PlanMemoryBudget(const MemoryBudgetInputs& inputs, MemoryBudgetPlan* plan,
   plan->host_reserve_bytes = inputs.host_reserve_bytes;
   plan->has_host_available = inputs.has_host_available;
   plan->routed_expert_bytes = inputs.routed_expert_bytes;
+  plan->expert_cache_in_device_memory = inputs.expert_cache_in_device_memory;
+  plan->staging_ring_bytes = inputs.staging_ring_bytes;
   std::size_t fixed = 0;
   if (!Add(fixed, inputs.backbone_bytes, &fixed) ||
       !Add(fixed, inputs.drafter_bytes, &fixed) ||
@@ -109,7 +114,8 @@ bool PlanMemoryBudget(const MemoryBudgetInputs& inputs, MemoryBudgetPlan* plan,
       !Add(fixed, inputs.scratch_bytes, &fixed) ||
       !Add(fixed, inputs.reader_scratch_bytes, &fixed) ||
       !Add(fixed, inputs.continuation_cache_bytes, &fixed) ||
-      !Add(fixed, inputs.safety_margin_bytes, &fixed)) {
+      !Add(fixed, inputs.safety_margin_bytes, &fixed) ||
+      !Add(fixed, inputs.staging_ring_bytes, &fixed)) {
     if (error_msg != nullptr)
       *error_msg = "fixed memory components overflow the host size range";
     *plan = {};
@@ -140,27 +146,56 @@ bool PlanMemoryBudget(const MemoryBudgetInputs& inputs, MemoryBudgetPlan* plan,
         plan->available_for_experts_bytes, plan->wddm_expert_limit_bytes);
   }
   if (inputs.has_host_available) {
-    // Snapshot captures and the disk writer draw host pages from the same
-    // pool. Reserve their headroom against what is still free before the
-    // expert cache is committed, not against the configured budget: a tight
-    // budget that leaves ample host memory keeps its full expert cache.
-    std::size_t pending_host = inputs.host_reserve_bytes;
-    if (!Add(pending_host, inputs.scratch_bytes, &pending_host) ||
-        !Add(pending_host, inputs.kv_reserved_bytes, &pending_host) ||
-        !Add(pending_host, inputs.reader_scratch_bytes, &pending_host) ||
-        !Add(pending_host, inputs.continuation_cache_bytes, &pending_host) ||
-        !Add(pending_host, inputs.ple_shelf_bytes, &pending_host)) {
-      if (error_msg != nullptr)
-        *error_msg = "host reservations overflow the host size range";
-      *plan = {};
-      return false;
+    if (inputs.expert_cache_in_device_memory) {
+      // Device arenas, KV/state and executor scratch use VRAM under WDDM.
+      // Only genuinely host-resident buffers consume host_available_bytes:
+      // the snapshot/OS reserve, the pinned staging ring, the SSD bounce
+      // scratch pool and the resident PLE shelf.
+      std::size_t host_required = inputs.host_reserve_bytes;
+      if (!Add(host_required, inputs.staging_ring_bytes, &host_required) ||
+          !Add(host_required, inputs.reader_scratch_bytes, &host_required) ||
+          !Add(host_required, inputs.ple_shelf_bytes, &host_required)) {
+        if (error_msg != nullptr)
+          *error_msg = "host reservations overflow the host size range";
+        *plan = {};
+        return false;
+      }
+      if (inputs.host_available_bytes < host_required) {
+        if (error_msg != nullptr)
+          *error_msg = "host RAM cannot reserve the fixed host overhead and " +
+                       std::to_string(GiB(inputs.staging_ring_bytes)) +
+                       " GiB expert staging ring (" +
+                       std::to_string(GiB(host_required)) + " GiB required, " +
+                       std::to_string(GiB(inputs.host_available_bytes)) +
+                       " GiB available)";
+        *plan = {};
+        return false;
+      }
+      plan->host_expert_limit_bytes =
+          inputs.host_available_bytes - host_required;
+    } else {
+      // Snapshot captures and the disk writer draw host pages from the same
+      // pool. Reserve their headroom against what is still free before the
+      // expert cache is committed, not against the configured budget: a tight
+      // budget that leaves ample host memory keeps its full expert cache.
+      std::size_t pending_host = inputs.host_reserve_bytes;
+      if (!Add(pending_host, inputs.scratch_bytes, &pending_host) ||
+          !Add(pending_host, inputs.kv_reserved_bytes, &pending_host) ||
+          !Add(pending_host, inputs.reader_scratch_bytes, &pending_host) ||
+          !Add(pending_host, inputs.continuation_cache_bytes, &pending_host) ||
+          !Add(pending_host, inputs.ple_shelf_bytes, &pending_host)) {
+        if (error_msg != nullptr)
+          *error_msg = "host reservations overflow the host size range";
+        *plan = {};
+        return false;
+      }
+      plan->host_expert_limit_bytes =
+          inputs.host_available_bytes > pending_host
+              ? inputs.host_available_bytes - pending_host
+              : 0;
+      plan->available_for_experts_bytes = std::min(
+          plan->available_for_experts_bytes, plan->host_expert_limit_bytes);
     }
-    plan->host_expert_limit_bytes =
-        inputs.host_available_bytes > pending_host
-            ? inputs.host_available_bytes - pending_host
-            : 0;
-    plan->available_for_experts_bytes = std::min(
-        plan->available_for_experts_bytes, plan->host_expert_limit_bytes);
   }
   plan->expert_cache_bytes =
       std::min(plan->available_for_experts_bytes, inputs.routed_expert_bytes);

@@ -13,6 +13,7 @@
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "src/runtime/hip/moe_cache/ssd_batch_reader.hpp"
@@ -109,7 +110,7 @@ void CheckTokenPriorEviction() {
     throw std::runtime_error("token-prior eviction depends on input order");
 }
 
-void Run() {
+void RunForMode(gufo::storage::ArenaMode arena_mode) {
   CheckTokenPriorEviction();
   const auto file_bytes =
       static_cast<std::size_t>(kTensorOffsets.back() + kExperts * kExpertBytes);
@@ -154,7 +155,9 @@ void Run() {
   std::string error;
   auto manager = gufo::storage::ExpertCacheManager::Create(
       std::span<const StreamedLayerSpec>(&layer, 1), two_slot_budget,
-      kExpertsUsed, kExperts, indirection, &error);
+      kExpertsUsed, kExperts, indirection, &error, nullptr, 0.0F,
+      gufo::storage::ExpertCacheManager::VictimPolicy::kLru, 1024, {}, false,
+      {}, arena_mode);
   if (!manager)
     throw std::runtime_error("cache creation failed: " + error);
   if (manager->slots_per_layer() != kExpertsUsed)
@@ -210,7 +213,8 @@ void Run() {
   auto hot_manager = gufo::storage::ExpertCacheManager::Create(
       std::span<const StreamedLayerSpec>(&layer, 1), three_slot_budget,
       kExpertsUsed, kExperts, hot_indirection, &error, nullptr, 0.0F,
-      gufo::storage::ExpertCacheManager::VictimPolicy::kCumulativeHotness);
+      gufo::storage::ExpertCacheManager::VictimPolicy::kCumulativeHotness, 1024,
+      {}, false, {}, arena_mode);
   if (!hot_manager || hot_manager->slots_per_layer() != 3)
     throw std::runtime_error("hotness cache creation failed: " + error);
   const std::array<std::int32_t, kExpertsUsed> hot_seed{0, 1};
@@ -223,7 +227,9 @@ void Run() {
   future_indirection.fill(-1);
   auto future_manager = gufo::storage::ExpertCacheManager::Create(
       std::span<const StreamedLayerSpec>(&layer, 1), three_slot_budget,
-      kExpertsUsed, kExperts, future_indirection, &error);
+      kExpertsUsed, kExperts, future_indirection, &error, nullptr, 0.0F,
+      gufo::storage::ExpertCacheManager::VictimPolicy::kLru, 1024, {}, false,
+      {}, arena_mode);
   if (!future_manager)
     throw std::runtime_error("future-use cache creation failed: " + error);
   const std::array<std::int32_t, 3> future_seed{0, 1, 2};
@@ -260,7 +266,8 @@ void Run() {
   auto decayed_manager = gufo::storage::ExpertCacheManager::Create(
       std::span<const StreamedLayerSpec>(&layer, 1), three_slot_budget,
       kExpertsUsed, kExperts, decayed_indirection, &error, nullptr, 0.0F,
-      gufo::storage::ExpertCacheManager::VictimPolicy::kDecayedHotness, 1);
+      gufo::storage::ExpertCacheManager::VictimPolicy::kDecayedHotness, 1, {},
+      false, {}, arena_mode);
   if (!decayed_manager)
     throw std::runtime_error("decayed cache creation failed: " + error);
   if (!decayed_manager->Resolve(0, hot_seed, hot_seed_slots, &error, {},
@@ -283,7 +290,9 @@ void Run() {
   desk_indirection.fill(-1);
   auto desk_manager = gufo::storage::ExpertCacheManager::Create(
       std::span<const StreamedLayerSpec>(&layer, 1), three_slot_budget,
-      kExpertsUsed, kExperts, desk_indirection, &error);
+      kExpertsUsed, kExperts, desk_indirection, &error, nullptr, 0.0F,
+      gufo::storage::ExpertCacheManager::VictimPolicy::kLru, 1024, {}, false,
+      {}, arena_mode);
   if (!desk_manager)
     throw std::runtime_error("desk cache creation failed: " + error);
   const std::array<std::int32_t, 2> desk_experts{0, 1};
@@ -319,7 +328,9 @@ void Run() {
   resident_indirection.fill(-1);
   auto resident_manager = gufo::storage::ExpertCacheManager::Create(
       std::span<const StreamedLayerSpec>(&layer, 1), three_slot_budget,
-      kExpertsUsed, kExperts, resident_indirection, &error);
+      kExpertsUsed, kExperts, resident_indirection, &error, nullptr, 0.0F,
+      gufo::storage::ExpertCacheManager::VictimPolicy::kLru, 1024, {}, false,
+      {}, arena_mode);
   if (!resident_manager)
     throw std::runtime_error("resident desk cache creation failed: " + error);
   const std::array<std::int32_t, 3> pass_zero_resident{0, 1, 2};
@@ -352,7 +363,9 @@ void Run() {
   async_indirection.fill(-1);
   auto async_manager = gufo::storage::ExpertCacheManager::Create(
       std::span<const StreamedLayerSpec>(&layer, 1), three_slot_budget,
-      kExpertsUsed, kExperts, async_indirection, &error);
+      kExpertsUsed, kExperts, async_indirection, &error, nullptr, 0.0F,
+      gufo::storage::ExpertCacheManager::VictimPolicy::kLru, 1024, {}, false,
+      {}, arena_mode);
   if (!async_manager)
     throw std::runtime_error("async cache creation failed: " + error);
   if (async_manager->slots_per_layer() != 3)
@@ -389,7 +402,9 @@ void Run() {
   constexpr std::size_t speculative_budget = 1024 * 1024;
   auto speculative_manager = gufo::storage::ExpertCacheManager::Create(
       speculative_layers, speculative_budget, kExpertsUsed, kExperts,
-      speculative_indirection, &error);
+      speculative_indirection, &error, nullptr, 0.0F,
+      gufo::storage::ExpertCacheManager::VictimPolicy::kLru, 1024, {}, false,
+      {}, arena_mode);
   if (!speculative_manager)
     throw std::runtime_error("speculative cache creation failed: " + error);
   const std::array<std::int32_t, 1> speculative_prediction{2};
@@ -452,8 +467,8 @@ void Run() {
   auto skewed_manager = gufo::storage::ExpertCacheManager::Create(
       skewed_layers, skewed_budget, kExpertsUsed, kExperts, skewed_indirection,
       &error, nullptr, 0.0F,
-      gufo::storage::ExpertCacheManager::VictimPolicy::kLru, 1024,
-      slot_profile);
+      gufo::storage::ExpertCacheManager::VictimPolicy::kLru, 1024, slot_profile,
+      false, {}, arena_mode);
   if (!skewed_manager || skewed_manager->slots_for_layer(0) != 2 ||
       skewed_manager->slots_for_layer(1) != 3 ||
       skewed_manager->layer_views()[0].expert_cache_slots != 2 ||
@@ -462,13 +477,16 @@ void Run() {
                              error);
   }
   const std::array<std::uint32_t, 2> oversized_profile{3, 3};
-  if (gufo::storage::ExpertCacheManager::Create(
-          skewed_layers, skewed_budget, kExpertsUsed, kExperts,
-          skewed_indirection, &error, nullptr, 0.0F,
-          gufo::storage::ExpertCacheManager::VictimPolicy::kLru, 1024,
-          oversized_profile) != nullptr) {
+  auto trimmed_manager = gufo::storage::ExpertCacheManager::Create(
+      skewed_layers, skewed_budget, kExpertsUsed, kExperts, skewed_indirection,
+      &error, nullptr, 0.0F,
+      gufo::storage::ExpertCacheManager::VictimPolicy::kLru, 1024,
+      oversized_profile, false, {}, arena_mode);
+  if (!trimmed_manager || trimmed_manager->slots_for_layer(0) +
+                                  trimmed_manager->slots_for_layer(1) !=
+                              5) {
     throw std::runtime_error(
-        "non-uniform slot profile was accepted above the budget");
+        "mixed-quant slot profile was not trimmed to the budget");
   }
 
   // A reader submission fault must roll back reservations and pins so a
@@ -478,7 +496,9 @@ void Run() {
     fault_indirection.fill(-1);
     auto fault_manager = gufo::storage::ExpertCacheManager::Create(
         std::span<const StreamedLayerSpec>(&layer, 1), two_slot_budget,
-        kExpertsUsed, kExperts, fault_indirection, &error);
+        kExpertsUsed, kExperts, fault_indirection, &error, nullptr, 0.0F,
+        gufo::storage::ExpertCacheManager::VictimPolicy::kLru, 1024, {}, false,
+        {}, arena_mode);
     if (!fault_manager)
       throw std::runtime_error("fault cache creation failed: " + error);
     gufo::storage::SsdBatchReaderTestAccess::FaultNextReader(1);
@@ -502,18 +522,39 @@ void Run() {
     fault_manager->Release(0);
   }
 
+  // Destroying a manager with an in-flight prefetch must drain its SSD and
+  // H2D work before staging, events and arenas are freed.
+  for (const std::uint32_t delay : {0U, 1U}) {
+    std::array<std::int32_t, kExperts> doomed_indirection{};
+    doomed_indirection.fill(-1);
+    auto doomed = gufo::storage::ExpertCacheManager::Create(
+        std::span<const StreamedLayerSpec>(&layer, 1), three_slot_budget,
+        kExpertsUsed, kExperts, doomed_indirection, &error, nullptr, 0.0F,
+        gufo::storage::ExpertCacheManager::VictimPolicy::kLru, 1024, {}, false,
+        {}, arena_mode);
+    if (!doomed)
+      throw std::runtime_error("cleanup cache creation failed: " + error);
+    const std::array<std::int32_t, 1> doomed_prediction{2};
+    if (!doomed->Prefetch(0, doomed_prediction, 8, &error))
+      throw std::runtime_error("cleanup prefetch failed: " + error);
+    if (delay != 0)
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+
   std::cout
-      << "expert_cache_manager_test: packed GTT arenas, asynchronous and empty "
-         "prefetch batches, speculative cap, scratch reads, pin release, "
-         "non-uniform slots, adaptive profile scaling, and LRU indirection "
-         "passed\n";
+      << "expert_cache_manager_test: "
+      << gufo::storage::ArenaModeName(arena_mode)
+      << " arenas, asynchronous and empty prefetch batches, speculative cap, "
+         "scratch reads, pin release, non-uniform slots, adaptive profile "
+         "scaling, and LRU indirection passed\n";
 }
 
 }  // namespace
 
 int main() {
   try {
-    Run();
+    RunForMode(gufo::storage::ArenaMode::kHostMapped);
+    RunForMode(gufo::storage::ArenaMode::kDevice);
     return 0;
   } catch (const std::exception& error) {
     std::cerr << "expert_cache_manager_test: " << error.what() << '\n';

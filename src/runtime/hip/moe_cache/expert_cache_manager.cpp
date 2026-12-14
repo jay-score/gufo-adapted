@@ -7,8 +7,10 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <future>
 #include <gufo/ext/json.hpp>
@@ -18,14 +20,41 @@
 #include <numeric>
 #include <set>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
+#include "src/platform/os/gpu_budget.hpp"
+#include "src/runtime/hip/admission_memory.hpp"
 #include "src/runtime/hip/moe_cache/ssd_batch_reader.hpp"
 #include "src/runtime/hip/moe_cache/ssd_stats.hpp"
 
 namespace gufo::storage {
+
+ArenaMode ResolveArenaMode(ArenaMode mode) noexcept {
+  if (mode != ArenaMode::kAuto)
+    return mode;
+  int device = 0;
+  hipDeviceProp_t properties{};
+  if (hipGetDevice(&device) != hipSuccess ||
+      hipGetDeviceProperties(&properties, device) != hipSuccess)
+    return ArenaMode::kHostMapped;
+  const std::string_view arch(
+      properties.gcnArchName,
+      strnlen(properties.gcnArchName, sizeof(properties.gcnArchName)));
+  const auto node =
+      gufo::hip::DxgiNodeFromMask(properties.luidDeviceNodeMask, arch);
+  if (!node.has_value())
+    return ArenaMode::kHostMapped;
+  std::array<std::uint8_t, 8> luid{};
+  static_assert(sizeof(luid) == sizeof(properties.luid));
+  std::memcpy(luid.data(), properties.luid, luid.size());
+  return gufo::platform::QueryGpuLocalBudget(luid, *node).has_value()
+             ? ArenaMode::kDevice
+             : ArenaMode::kHostMapped;
+}
+
 namespace {
 
 constexpr std::size_t kTailMargin = 4096;
@@ -63,12 +92,28 @@ struct SpeculativeTransaction {
   bool released{false};
 };
 
+struct CacheLayer;
+
 struct PrefetchJob {
+  ~PrefetchJob() {
+    if (transfer_event != nullptr)
+      (void)hipEventDestroy(transfer_event);
+  }
+
   std::shared_future<SsdReadBatchResult> result;
   SsdBatchReader* reader{nullptr};
   SsdBatchReader::BatchId batch_id{0};
   std::vector<std::uint32_t> slots;
   std::vector<std::uint64_t> generations;
+  std::vector<void*> device_destinations;
+  std::vector<std::size_t> staging_leases;
+  CacheLayer* cache{nullptr};
+  hipEvent_t transfer_event{nullptr};
+  SsdReadBatchResult batch_result;
+  bool result_ready{false};
+  bool got_result{false};
+  bool transfer_submitted{false};
+  bool transfer_failed{false};
   bool prefill{false};
   bool promoted{false};
   bool finalized{false};
@@ -102,15 +147,129 @@ struct CacheLayer {
   bool last_route_was_prefill{false};
 
   ~CacheLayer() {
-    for (void* arena : host_arenas) {
-      if (arena != nullptr) {
-        const hipError_t status = hipHostFree(arena);
+    for (std::size_t weight = 0; weight < host_arenas.size(); ++weight) {
+      if (host_arenas[weight] != nullptr) {
+        const hipError_t status = hipHostFree(host_arenas[weight]);
         if (status != hipSuccess)
           std::fprintf(stderr, "expert cache hipHostFree failed: %s\n",
+                       hipGetErrorString(status));
+      } else if (device_arenas[weight] != nullptr) {
+        const hipError_t status = hipFree(device_arenas[weight]);
+        if (status != hipSuccess)
+          std::fprintf(stderr, "expert cache hipFree failed: %s\n",
                        hipGetErrorString(status));
       }
     }
   }
+};
+
+class StagingRing {
+public:
+  static std::unique_ptr<StagingRing> Create(std::size_t count,
+                                             std::size_t buffer_bytes) {
+    if (count == 0 || buffer_bytes == 0 ||
+        buffer_bytes % SsdBatchReader::Alignment() != 0) {
+      return nullptr;
+    }
+    auto ring =
+        std::unique_ptr<StagingRing>(new StagingRing(count, buffer_bytes));
+    for (std::size_t i = 0; i < count; ++i) {
+      void* buffer = nullptr;
+      if (hipHostMalloc(&buffer, buffer_bytes, hipHostMallocDefault) !=
+              hipSuccess ||
+          reinterpret_cast<std::uintptr_t>(buffer) %
+                  SsdBatchReader::Alignment() !=
+              0) {
+        if (buffer != nullptr)
+          (void)hipHostFree(buffer);
+        return nullptr;
+      }
+      ring->buffers_.push_back(buffer);
+      ring->free_.push_back(i);
+    }
+    return ring;
+  }
+
+  ~StagingRing() {
+    for (void* buffer : buffers_) {
+      if (buffer != nullptr)
+        (void)hipHostFree(buffer);
+    }
+  }
+
+  [[nodiscard]] std::size_t count() const noexcept { return buffers_.size(); }
+  [[nodiscard]] std::size_t buffer_bytes() const noexcept {
+    return buffer_bytes_;
+  }
+  [[nodiscard]] void* buffer(std::size_t lease) const noexcept {
+    return lease < buffers_.size() ? buffers_[lease] : nullptr;
+  }
+
+  [[nodiscard]] std::vector<std::size_t> TryAcquirePrefetch(std::size_t count) {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    const std::size_t capacity =
+        buffers_.size() > demand_floor_ ? buffers_.size() - demand_floor_ : 0;
+    if (count == 0 || prefetch_lease_count_ + count > capacity ||
+        free_.size() < count)
+      return {};
+    return TakeLocked(count, true);
+  }
+
+  [[nodiscard]] std::vector<std::size_t> AcquireDemand(std::size_t limit) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    available_.wait(lock, [&] { return !free_.empty(); });
+    return TakeLocked(std::min(limit, free_.size()), false);
+  }
+
+  void ReleasePrefetch(std::span<const std::size_t> leases) noexcept {
+    if (leases.empty())
+      return;
+    {
+      const std::lock_guard<std::mutex> lock(mutex_);
+      for (const std::size_t lease : leases) {
+        prefetch_lease_count_ =
+            prefetch_lease_count_ > 0 ? prefetch_lease_count_ - 1 : 0;
+        free_.push_back(lease);
+      }
+    }
+    available_.notify_all();
+  }
+
+  void ReleaseDemand(std::span<const std::size_t> leases) noexcept {
+    if (leases.empty())
+      return;
+    {
+      const std::lock_guard<std::mutex> lock(mutex_);
+      for (const std::size_t lease : leases)
+        free_.push_back(lease);
+    }
+    available_.notify_all();
+  }
+
+private:
+  StagingRing(std::size_t count, std::size_t buffer_bytes)
+      : buffer_bytes_(buffer_bytes),
+        demand_floor_(std::min<std::size_t>(count / 2, 24)) {}
+
+  std::vector<std::size_t> TakeLocked(std::size_t count, bool prefetch) {
+    std::vector<std::size_t> leases;
+    leases.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+      leases.push_back(free_.front());
+      free_.pop_front();
+    }
+    if (prefetch)
+      prefetch_lease_count_ += count;
+    return leases;
+  }
+
+  std::vector<void*> buffers_;
+  std::deque<std::size_t> free_;
+  std::size_t buffer_bytes_{0};
+  std::size_t demand_floor_{0};
+  std::size_t prefetch_lease_count_{0};
+  mutable std::mutex mutex_;
+  std::condition_variable available_;
 };
 
 void SetError(std::string* error_msg, std::string message) {
@@ -134,6 +293,9 @@ struct ExpertCacheManager::Impl {
   std::size_t pending_speculative_transactions{0};
   std::shared_ptr<SsdScratchPool> scratch_pool;
   std::map<std::filesystem::path, std::unique_ptr<SsdBatchReader>> readers;
+  ArenaMode arena_mode{ArenaMode::kHostMapped};
+  std::unique_ptr<StagingRing> staging_ring;
+  hipStream_t transfer_stream{nullptr};
   std::mutex mutex;
   SsdStats* stats{nullptr};
   float cache_prior_bias{0.0F};
@@ -283,39 +445,87 @@ struct ExpertCacheManager::Impl {
     }
   }
 
-  bool FinishPrefetchJob(CacheLayer& cache,
-                         const std::shared_ptr<PrefetchJob>& job, bool wait) {
+  void ReleaseJobStaging(const std::shared_ptr<PrefetchJob>& job) noexcept {
+    if (staging_ring != nullptr && !job->staging_leases.empty()) {
+      staging_ring->ReleasePrefetch(job->staging_leases);
+      job->staging_leases.clear();
+    }
+  }
+
+  /// Advances one job without blocking. Returns true once the job finalized.
+  bool PumpJobLocked(CacheLayer& cache,
+                     const std::shared_ptr<PrefetchJob>& job) {
     if (job->finalized)
       return true;
-    if (!wait && job->result.wait_for(std::chrono::nanoseconds{0}) !=
-                     std::future_status::ready) {
-      return false;
-    }
-    if (wait)
-      job->result.wait();
-
-    SsdReadBatchResult result;
-    bool got_result = true;
-    try {
-      result = job->result.get();
-    } catch (...) {
-      got_result = false;
-    }
-    std::uint64_t transferred = 0;
-    if (got_result) {
-      transferred = result.bytes_read;
-      if (stats != nullptr)
-        stats->RecordStorageRead(transferred, result.elapsed, job->prefill,
+    if (!job->result_ready) {
+      if (!job->result.valid() || job->result.wait_for(std::chrono::nanoseconds{
+                                      0}) != std::future_status::ready) {
+        return false;
+      }
+      try {
+        job->batch_result = job->result.get();
+        job->got_result = true;
+      } catch (...) {
+        job->got_result = false;
+      }
+      job->result_ready = true;
+      if (job->got_result && stats != nullptr)
+        stats->RecordStorageRead(job->batch_result.bytes_read,
+                                 job->batch_result.elapsed, job->prefill,
                                  !job->promoted);
     }
+
+    if (arena_mode == ArenaMode::kDevice && job->got_result &&
+        !job->transfer_submitted) {
+      hipError_t status = hipSuccess;
+      bool any_copy = false;
+      for (std::size_t i = 0; i < job->slots.size(); ++i) {
+        if (i >= job->batch_result.requests.size() ||
+            !job->batch_result.requests[i].completed)
+          continue;
+        if (i >= job->device_destinations.size() ||
+            job->device_destinations[i] == nullptr ||
+            i >= job->staging_leases.size())
+          continue;
+        auto* source =
+            const_cast<std::uint8_t*>(job->batch_result.requests[i].Payload());
+        status = hipMemcpyAsync(job->device_destinations[i], source,
+                                job->batch_result.requests[i].bytes,
+                                hipMemcpyHostToDevice, transfer_stream);
+        if (status != hipSuccess) {
+          job->transfer_failed = true;
+          break;
+        }
+        any_copy = true;
+      }
+      if (status == hipSuccess && any_copy && job->transfer_event != nullptr) {
+        if (hipEventRecord(job->transfer_event, transfer_stream) != hipSuccess)
+          job->transfer_failed = true;
+      }
+      job->transfer_submitted = true;
+    }
+
+    if (arena_mode == ArenaMode::kDevice && job->transfer_submitted &&
+        !job->transfer_failed && job->transfer_event != nullptr) {
+      const hipError_t status = hipEventQuery(job->transfer_event);
+      if (status == hipErrorNotReady)
+        return false;
+      if (status != hipSuccess)
+        job->transfer_failed = true;
+    }
+
+    // The GPU must finish reading staging before its leases can be reused and
+    // before any slot is exposed as ready.
+    ReleaseJobStaging(job);
 
     for (std::size_t i = 0; i < job->slots.size(); ++i) {
       const std::uint32_t slot_id = job->slots[i];
       Slot& slot = cache.slot_state[slot_id];
       if (slot.generation != job->generations[i])
         continue;
-      if (!got_result || i >= result.requests.size() ||
-          !result.requests[i].completed) {
+      if (!job->got_result || job->transfer_failed ||
+          i >= job->batch_result.requests.size() ||
+          !job->batch_result.requests[i].completed) {
         slot.read_failed.store(true, std::memory_order_release);
       }
       const std::uint32_t pending =
@@ -352,9 +562,48 @@ struct ExpertCacheManager::Impl {
     return true;
   }
 
+  /// Waits for one job outside the manager mutex, pumping its transfer under
+  /// the lock and synchronizing its event without it.
+  void WaitPrefetchJob(const std::shared_ptr<PrefetchJob>& job) {
+    if (job == nullptr || job->finalized)
+      return;
+    if (!job->result_ready && job->result.valid()) {
+      try {
+        job->result.wait();
+      } catch (...) {
+      }
+    }
+    for (;;) {
+      hipEvent_t event = nullptr;
+      bool finalized = false;
+      {
+        const std::lock_guard<std::mutex> lock(mutex);
+        CacheLayer* cache = job->cache;
+        if (cache == nullptr) {
+          ReleaseJobStaging(job);
+          job->finalized = true;
+          return;
+        }
+        finalized = PumpJobLocked(*cache, job);
+        if (!finalized && job->transfer_submitted && !job->transfer_failed)
+          event = job->transfer_event;
+      }
+      if (finalized)
+        return;
+      if (event == nullptr) {
+        std::this_thread::yield();
+        continue;
+      }
+      if (hipEventSynchronize(event) != hipSuccess) {
+        const std::lock_guard<std::mutex> lock(mutex);
+        job->transfer_failed = true;
+      }
+    }
+  }
+
   void ReapPrefetchJobs(CacheLayer& cache) {
     for (const auto& job : cache.prefetch_jobs)
-      (void)FinishPrefetchJob(cache, job, false);
+      (void)PumpJobLocked(cache, job);
     std::erase_if(cache.prefetch_jobs,
                   [](const auto& job) { return job->finalized; });
     std::erase_if(cache.prefetch_slots, [&](std::uint32_t slot_id) {
@@ -365,23 +614,51 @@ struct ExpertCacheManager::Impl {
     });
   }
 
-  void DrainPrefetch() {
-    const std::lock_guard<std::mutex> lock(mutex);
+  void ReapAllPrefetchJobsLocked() {
     for (auto& cache_ptr : caches) {
-      if (cache_ptr == nullptr)
-        continue;
-      CacheLayer& cache = *cache_ptr;
-      for (const auto& job : cache.prefetch_jobs)
-        (void)FinishPrefetchJob(cache, job, true);
-      cache.prefetch_jobs.clear();
+      if (cache_ptr != nullptr)
+        ReapPrefetchJobs(*cache_ptr);
     }
+  }
+
+  void DrainPrefetch() {
+    std::vector<std::shared_ptr<PrefetchJob>> jobs;
+    {
+      const std::lock_guard<std::mutex> lock(mutex);
+      for (auto& cache_ptr : caches) {
+        if (cache_ptr == nullptr)
+          continue;
+        for (const auto& job : cache_ptr->prefetch_jobs)
+          jobs.push_back(job);
+      }
+    }
+    for (const auto& job : jobs)
+      WaitPrefetchJob(job);
+    {
+      const std::lock_guard<std::mutex> lock(mutex);
+      for (auto& cache_ptr : caches) {
+        if (cache_ptr != nullptr)
+          cache_ptr->prefetch_jobs.clear();
+      }
+    }
+  }
+
+  void Shutdown() noexcept {
+    DrainPrefetch();
+    if (transfer_stream != nullptr) {
+      (void)hipStreamSynchronize(transfer_stream);
+      (void)hipStreamDestroy(transfer_stream);
+      transfer_stream = nullptr;
+    }
+    caches.clear();
+    staging_ring.reset();
   }
 };
 
 ExpertCacheManager::ExpertCacheManager() : impl_(std::make_unique<Impl>()) {}
 ExpertCacheManager::~ExpertCacheManager() {
   if (impl_ != nullptr)
-    impl_->DrainPrefetch();
+    impl_->Shutdown();
 }
 
 namespace {
@@ -655,9 +932,10 @@ std::unique_ptr<ExpertCacheManager> ExpertCacheManager::Create(
     SsdStats* stats, float cache_prior_bias, VictimPolicy victim_policy,
     std::uint32_t hotness_decay_tokens,
     std::span<const std::uint32_t> slot_profile, bool scale_slot_profile,
-    std::span<const SlotMarginalCurve> demand_curves) {
+    std::span<const SlotMarginalCurve> demand_curves, ArenaMode arena_mode) {
   auto manager = std::unique_ptr<ExpertCacheManager>(new ExpertCacheManager());
   auto& impl = *manager->impl_;
+  impl.arena_mode = ResolveArenaMode(arena_mode);
   impl.views.resize(layers.size());
   for (std::size_t i = 0; i < layers.size(); ++i) {
     impl.views[i] = StreamedLayerView{
@@ -757,14 +1035,14 @@ std::unique_ptr<ExpertCacheManager> ExpertCacheManager::Create(
       slot_profile = scaled_profile;
     }
   }
-  if (!slot_profile.empty()) {
+  bool use_profile = !slot_profile.empty();
+  if (use_profile) {
     if (slot_profile.size() != layers.size()) {
       SetError(error_msg,
                "expert cache slot profile has the wrong layer count");
       return nullptr;
     }
     std::size_t total_bytes = tail_bytes;
-    std::uint32_t max_slots = 0;
     for (std::size_t layer_id = 0; layer_id < layers.size(); ++layer_id) {
       const std::uint32_t slots = slot_profile[layer_id];
       if (!layers[layer_id].experts_streamed) {
@@ -772,6 +1050,7 @@ std::unique_ptr<ExpertCacheManager> ExpertCacheManager::Create(
           SetError(error_msg, "slot profile assigns slots to a dense layer");
           return nullptr;
         }
+        impl.layer_slots[layer_id] = 0;
         continue;
       }
       if (slots < experts_used || slots > num_experts) {
@@ -787,19 +1066,48 @@ std::unique_ptr<ExpertCacheManager> ExpertCacheManager::Create(
         return nullptr;
       }
       total_bytes += layer_slot_bytes[layer_id] * slots;
-      max_slots = std::max(max_slots, slots);
       impl.layer_slots[layer_id] = slots;
     }
-    if (total_bytes > budget_bytes) {
-      SetError(error_msg, "expert cache slot profile exceeds the budget");
-      return nullptr;
+    bool trimmed = false;
+    while (total_bytes > budget_bytes) {
+      std::size_t heaviest = layers.size();
+      for (std::size_t layer_id = 0; layer_id < layers.size(); ++layer_id) {
+        if (!layers[layer_id].experts_streamed ||
+            impl.layer_slots[layer_id] <= experts_used)
+          continue;
+        if (heaviest == layers.size() ||
+            layer_slot_bytes[layer_id] > layer_slot_bytes[heaviest] ||
+            (layer_slot_bytes[layer_id] == layer_slot_bytes[heaviest] &&
+             layer_id > heaviest))
+          heaviest = layer_id;
+      }
+      if (heaviest == layers.size()) {
+        use_profile = false;
+        break;
+      }
+      --impl.layer_slots[heaviest];
+      total_bytes -= layer_slot_bytes[heaviest];
+      trimmed = true;
     }
-    impl.slots_per_layer = max_slots;
-  } else {
+    if (!use_profile) {
+      std::clog << "expert_cache_profile_fallback reason=mixed_quant_budget "
+                << "budget_bytes=" << budget_bytes
+                << " tail_bytes=" << tail_bytes << '\n';
+    } else if (trimmed) {
+      std::clog << "expert_cache_profile_trimmed budget_bytes=" << budget_bytes
+                << " total_bytes=" << total_bytes << '\n';
+    }
+  }
+  if (!use_profile) {
     impl.slots_per_layer = uniform_slots;
     for (std::size_t layer_id = 0; layer_id < layers.size(); ++layer_id)
-      if (layers[layer_id].experts_streamed)
-        impl.layer_slots[layer_id] = uniform_slots;
+      impl.layer_slots[layer_id] =
+          layers[layer_id].experts_streamed ? uniform_slots : 0;
+  } else {
+    std::uint32_t max_slots = 0;
+    for (std::size_t layer_id = 0; layer_id < layers.size(); ++layer_id)
+      max_slots = std::max(max_slots, impl.layer_slots[layer_id]);
+    impl.slots_per_layer = max_slots;
   }
 
   try {
@@ -808,6 +1116,24 @@ std::unique_ptr<ExpertCacheManager> ExpertCacheManager::Create(
         shared_scratch_bytes / kSharedScratchBufferCount;
     impl.scratch_pool =
         SsdScratchPool::Create(kSharedScratchBufferCount, scratch_buffer_bytes);
+    if (impl.arena_mode == ArenaMode::kDevice) {
+      const std::size_t ring_bytes = StagingRingBytes(layers);
+      const std::size_t slot_buffer_bytes =
+          (impl.max_expert_bytes + SsdBatchReader::Alignment() - 1) &
+          ~(SsdBatchReader::Alignment() - 1);
+      if (slot_buffer_bytes == 0 ||
+          hipStreamCreateWithFlags(&impl.transfer_stream,
+                                   hipStreamNonBlocking) != hipSuccess) {
+        SetError(error_msg, "hipStreamCreateWithFlags failed for expert cache");
+        return nullptr;
+      }
+      impl.staging_ring = StagingRing::Create(ring_bytes / slot_buffer_bytes,
+                                              slot_buffer_bytes);
+      if (impl.staging_ring == nullptr) {
+        SetError(error_msg, "hipHostMalloc failed for expert staging ring");
+        return nullptr;
+      }
+    }
     for (std::size_t layer_id = 0; layer_id < layers.size(); ++layer_id) {
       if (!layers[layer_id].experts_streamed)
         continue;
@@ -833,23 +1159,31 @@ std::unique_ptr<ExpertCacheManager> ExpertCacheManager::Create(
         }
         const std::size_t arena_bytes =
             static_cast<std::size_t>(slots) * source.expert_bytes + kTailMargin;
-        if (hipHostMalloc(&cache->host_arenas[weight], arena_bytes,
-                          hipHostMallocMapped) != hipSuccess) {
-          SetError(error_msg, "hipHostMalloc failed for expert slot arena");
-          return nullptr;
-        }
-        if (reinterpret_cast<std::uintptr_t>(cache->host_arenas[weight]) %
-                SsdBatchReader::Alignment() !=
-            0) {
-          SetError(error_msg, "HIP expert arena is not 4096-byte aligned");
-          return nullptr;
-        }
-        if (hipHostGetDevicePointer(&cache->device_arenas[weight],
-                                    cache->host_arenas[weight],
-                                    0) != hipSuccess) {
-          SetError(error_msg,
-                   "hipHostGetDevicePointer failed for expert slot arena");
-          return nullptr;
+        if (impl.arena_mode == ArenaMode::kDevice) {
+          if (hipMalloc(&cache->device_arenas[weight], arena_bytes) !=
+              hipSuccess) {
+            SetError(error_msg, "hipMalloc failed for expert slot arena");
+            return nullptr;
+          }
+        } else {
+          if (hipHostMalloc(&cache->host_arenas[weight], arena_bytes,
+                            hipHostMallocMapped) != hipSuccess) {
+            SetError(error_msg, "hipHostMalloc failed for expert slot arena");
+            return nullptr;
+          }
+          if (reinterpret_cast<std::uintptr_t>(cache->host_arenas[weight]) %
+                  SsdBatchReader::Alignment() !=
+              0) {
+            SetError(error_msg, "HIP expert arena is not 4096-byte aligned");
+            return nullptr;
+          }
+          if (hipHostGetDevicePointer(&cache->device_arenas[weight],
+                                      cache->host_arenas[weight],
+                                      0) != hipSuccess) {
+            SetError(error_msg,
+                     "hipHostGetDevicePointer failed for expert slot arena");
+            return nullptr;
+          }
         }
         cache->view.device_arenas[weight] = cache->device_arenas[weight];
         if (arena_bytes >
@@ -954,6 +1288,30 @@ std::size_t ExpertCacheManager::SharedScratchBytes(
   return buffer_bytes * kSharedScratchBufferCount;
 }
 
+std::size_t ExpertCacheManager::StagingRingBytes(
+    std::span<const StreamedLayerSpec> layers) {
+  std::size_t max_expert_bytes = 0;
+  for (const auto& layer : layers) {
+    if (!layer.experts_streamed)
+      continue;
+    for (const auto& source : layer.expert_sources)
+      max_expert_bytes = std::max(max_expert_bytes, source.expert_bytes);
+  }
+  if (max_expert_bytes == 0 ||
+      max_expert_bytes > std::numeric_limits<std::size_t>::max() -
+                             (SsdBatchReader::Alignment() - 1)) {
+    throw std::invalid_argument("streamed expert staging geometry is invalid");
+  }
+  const std::size_t aligned =
+      (max_expert_bytes + SsdBatchReader::Alignment() - 1) &
+      ~(SsdBatchReader::Alignment() - 1);
+  constexpr std::size_t kTarget = 64 * 1024 * 1024;
+  const std::size_t count = std::clamp<std::size_t>(kTarget / aligned, 12, 96);
+  if (aligned > std::numeric_limits<std::size_t>::max() / count)
+    throw std::overflow_error("streamed expert staging ring size overflows");
+  return aligned * count;
+}
+
 bool ExpertCacheManager::Prewarm(WarmupResult* result, std::string* error_msg) {
   if (result != nullptr)
     *result = {};
@@ -1020,7 +1378,7 @@ bool ExpertCacheManager::Prefetch(std::uint32_t layer_id,
   }
   const std::lock_guard<std::mutex> lock(impl_->mutex);
   CacheLayer& cache = *impl_->caches[layer_id];
-  impl_->ReapPrefetchJobs(cache);
+  impl_->ReapAllPrefetchJobsLocked();
   // Stage A and Stage B may predict the same future layer. Keep the first
   // batch intact; never mutate its slot vector or submit a duplicate flight.
   if (!cache.prefetch_slots.empty() ||
@@ -1114,8 +1472,19 @@ bool ExpertCacheManager::Prefetch(std::uint32_t layer_id,
     std::vector<SsdReadRequest> requests;
     std::vector<std::uint32_t> slots;
     std::vector<std::uint64_t> generations;
+    std::vector<void*> device_destinations;
+    std::vector<std::size_t> staging_leases;
   };
   std::map<std::filesystem::path, GroupRead> groups;
+  const auto release_group_staging = [&] {
+    if (impl_->staging_ring == nullptr)
+      return;
+    for (auto& [path, group] : groups) {
+      (void)path;
+      impl_->staging_ring->ReleasePrefetch(group.staging_leases);
+      group.staging_leases.clear();
+    }
+  };
   for (std::size_t i = 0; i < selected; ++i) {
     const std::int32_t expert = candidates[i].expert;
     const std::int32_t mapped = impl_->Mapping(layer_id, expert);
@@ -1134,9 +1503,19 @@ bool ExpertCacheManager::Prefetch(std::uint32_t layer_id,
       continue;
     }
 
+    std::vector<std::size_t> expert_leases;
+    if (impl_->arena_mode == ArenaMode::kDevice) {
+      expert_leases =
+          impl_->staging_ring->TryAcquirePrefetch(cache.expert_bytes.size());
+      if (expert_leases.empty())
+        break;
+    }
     const std::int32_t victim = impl_->ChooseVictim(cache);
-    if (victim < 0)
+    if (victim < 0) {
+      if (impl_->staging_ring != nullptr)
+        impl_->staging_ring->ReleasePrefetch(expert_leases);
       continue;
+    }
     Slot& slot = cache.slot_state[static_cast<std::uint32_t>(victim)];
     if (slot.expert_id >= 0)
       impl_->Mapping(layer_id, static_cast<std::uint32_t>(slot.expert_id)) = -1;
@@ -1157,18 +1536,41 @@ bool ExpertCacheManager::Prefetch(std::uint32_t layer_id,
     cache.prior_score[static_cast<std::uint32_t>(expert)] = std::min(
         1000.0F, cache.prior_score[static_cast<std::uint32_t>(expert)] + 1.0F);
 
+    bool expert_overflow = false;
     for (std::size_t weight = 0; weight < cache.expert_bytes.size(); ++weight) {
       const auto& source = cache.view.expert_sources[weight];
       if (static_cast<std::uint64_t>(expert) >
           (std::numeric_limits<std::uint64_t>::max() - source.file_offset) /
               source.expert_bytes) {
-        SetError(error_msg, "prefetch source file offset overflows");
-        slot.read_failed.store(true, std::memory_order_release);
-        continue;
+        expert_overflow = true;
+        break;
       }
-      auto* destination =
-          static_cast<std::uint8_t*>(cache.host_arenas[weight]) +
-          static_cast<std::size_t>(victim) * cache.expert_bytes[weight];
+    }
+    if (expert_overflow) {
+      SetError(error_msg, "prefetch source file offset overflows");
+      slot.read_failed.store(true, std::memory_order_release);
+      if (impl_->staging_ring != nullptr)
+        impl_->staging_ring->ReleasePrefetch(expert_leases);
+      continue;
+    }
+    for (std::size_t weight = 0; weight < cache.expert_bytes.size(); ++weight) {
+      const auto& source = cache.view.expert_sources[weight];
+      void* destination = nullptr;
+      void* device_destination = nullptr;
+      std::size_t capacity = source.expert_bytes;
+      std::size_t lease = 0;
+      if (impl_->arena_mode == ArenaMode::kDevice) {
+        lease = expert_leases[weight];
+        destination = impl_->staging_ring->buffer(lease);
+        capacity = impl_->staging_ring->buffer_bytes();
+        device_destination =
+            static_cast<std::uint8_t*>(cache.device_arenas[weight]) +
+            static_cast<std::size_t>(victim) * cache.expert_bytes[weight];
+      } else {
+        destination =
+            static_cast<std::uint8_t*>(cache.host_arenas[weight]) +
+            static_cast<std::size_t>(victim) * cache.expert_bytes[weight];
+      }
       auto& group = groups[source.file_path];
       group.requests.push_back(
           {.file_offset =
@@ -1176,9 +1578,12 @@ bool ExpertCacheManager::Prefetch(std::uint32_t layer_id,
                static_cast<std::uint64_t>(expert) * source.expert_bytes,
            .bytes = source.expert_bytes,
            .destination = destination,
-           .destination_capacity = source.expert_bytes});
+           .destination_capacity = capacity});
       group.slots.push_back(static_cast<std::uint32_t>(victim));
       group.generations.push_back(slot.generation);
+      group.device_destinations.push_back(device_destination);
+      if (impl_->arena_mode == ArenaMode::kDevice)
+        group.staging_leases.push_back(lease);
       slot.pending_reads.fetch_add(1, std::memory_order_acq_rel);
     }
   }
@@ -1193,6 +1598,7 @@ bool ExpertCacheManager::Prefetch(std::uint32_t layer_id,
     } catch (const std::exception& error) {
       SetError(error_msg, "allocating speculative transaction failed: " +
                               std::string(error.what()));
+      release_group_staging();
       for (auto& [path, group] : groups) {
         (void)path;
         for (std::size_t i = 0; i < group.slots.size(); ++i)
@@ -1204,6 +1610,7 @@ bool ExpertCacheManager::Prefetch(std::uint32_t layer_id,
   for (auto& [path, group] : groups) {
     auto* reader = impl_->Reader(path, error_msg);
     if (reader == nullptr) {
+      release_group_staging();
       for (auto& [remaining_path, remaining] : groups) {
         (void)remaining_path;
         for (std::size_t i = 0; i < remaining.slots.size(); ++i)
@@ -1217,10 +1624,28 @@ bool ExpertCacheManager::Prefetch(std::uint32_t layer_id,
     }
     auto job = std::make_shared<PrefetchJob>();
     job->reader = reader;
+    job->cache = &cache;
     job->prefill = prefill;
     job->slots = std::move(group.slots);
     job->generations = std::move(group.generations);
+    job->device_destinations = std::move(group.device_destinations);
+    job->staging_leases = std::move(group.staging_leases);
     try {
+      if (impl_->arena_mode == ArenaMode::kDevice &&
+          hipEventCreateWithFlags(&job->transfer_event,
+                                  hipEventDisableTiming) != hipSuccess) {
+        SetError(error_msg,
+                 "hipEventCreateWithFlags failed for expert transfer");
+        impl_->ReleaseJobStaging(job);
+        for (std::size_t i = 0; i < job->slots.size(); ++i)
+          fail_prefetch_read(job->slots[i], job->generations[i]);
+        release_group_staging();
+        if (transaction != nullptr) {
+          transaction->submission_finished = true;
+          impl_->MaybeReleaseSpeculativeTransaction(cache, transaction);
+        }
+        return false;
+      }
       job->result = reader
                         ->SubmitBatchAsync(std::move(group.requests),
                                            &job->batch_id, speculative)
@@ -1238,11 +1663,15 @@ bool ExpertCacheManager::Prefetch(std::uint32_t layer_id,
       SetError(error_msg, "submitting expert prefetch failed: " +
                               std::string(error.what()));
       if (job->result.valid()) {
-        job->result.wait();
-        (void)job->result.get();
+        // Keep the future and its staging leases alive; the next nonblocking
+        // reap observes its completion without waiting under the lock.
+        cache.prefetch_jobs.push_back(job);
+      } else {
+        impl_->ReleaseJobStaging(job);
+        for (std::size_t i = 0; i < job->slots.size(); ++i)
+          fail_prefetch_read(job->slots[i], job->generations[i]);
       }
-      for (std::size_t i = 0; i < job->slots.size(); ++i)
-        fail_prefetch_read(job->slots[i], job->generations[i]);
+      release_group_staging();
       for (auto& [remaining_path, remaining] : groups) {
         (void)remaining_path;
         for (std::size_t i = 0; i < remaining.slots.size(); ++i)
@@ -1436,7 +1865,7 @@ bool ExpertCacheManager::Resolve(
     SetError(error_msg, "expert cache resolve has invalid dimensions");
     return false;
   }
-  const std::lock_guard<std::mutex> lock(impl_->mutex);
+  std::unique_lock<std::mutex> lock(impl_->mutex);
   CacheLayer& cache = *impl_->caches[layer_id];
   if (impl_->victim_policy == VictimPolicy::kDecayedHotness &&
       count_route_hotness) {
@@ -1459,7 +1888,7 @@ bool ExpertCacheManager::Resolve(
       return false;
     }
   }
-  impl_->ReapPrefetchJobs(cache);
+  impl_->ReapAllPrefetchJobsLocked();
   if (!cache.pinned_slots.empty()) {
     SetError(error_msg, "expert cache layer still has pinned slots");
     return false;
@@ -1501,6 +1930,77 @@ bool ExpertCacheManager::Resolve(
     SetError(error_msg, "active expert set exceeds the layer slot capacity");
     return false;
   }
+
+  // Join in-flight prefetches through their SSD and H2D events without holding
+  // the manager mutex.
+  std::uint64_t late_prefetch_requests = 0;
+  std::chrono::nanoseconds prefetch_wait{0};
+  for (;;) {
+    std::vector<std::int32_t> waiting_experts;
+    std::vector<std::shared_ptr<PrefetchJob>> wait_jobs;
+    for (const auto expert : unique) {
+      const auto mapped =
+          impl_->expert_id_to_slot[static_cast<std::size_t>(layer_id) *
+                                       impl_->num_experts +
+                                   expert];
+      if (mapped < 0)
+        continue;
+      Slot& slot = cache.slot_state[static_cast<std::uint32_t>(mapped)];
+      if (slot.state.load(std::memory_order_acquire) !=
+          SlotState::kInFlightPinned)
+        continue;
+      const auto generation = slot.generation;
+      bool found_job = false;
+      for (const auto& job : cache.prefetch_jobs) {
+        const bool owns_slot = [&] {
+          for (std::size_t i = 0; i < job->slots.size(); ++i) {
+            if (job->slots[i] == static_cast<std::uint32_t>(mapped) &&
+                job->generations[i] == generation)
+              return true;
+          }
+          return false;
+        }();
+        if (!owns_slot)
+          continue;
+        found_job = true;
+        if (job->reader != nullptr &&
+            job->reader->PromotePrefetch(job->batch_id))
+          job->promoted = true;
+        if (std::find(wait_jobs.begin(), wait_jobs.end(), job) ==
+            wait_jobs.end())
+          wait_jobs.push_back(job);
+      }
+      if (!found_job) {
+        SetError(error_msg, "in-flight expert has no completion batch");
+        return false;
+      }
+      waiting_experts.push_back(expert);
+    }
+    if (waiting_experts.empty())
+      break;
+    lock.unlock();
+    const auto wait_start = std::chrono::steady_clock::now();
+    for (const auto& job : wait_jobs)
+      impl_->WaitPrefetchJob(job);
+    const auto waited = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - wait_start);
+    lock.lock();
+    impl_->ReapAllPrefetchJobsLocked();
+    if (!cache.pinned_slots.empty()) {
+      SetError(error_msg, "expert cache layer still has pinned slots");
+      return false;
+    }
+    late_prefetch_requests += waiting_experts.size();
+    prefetch_wait += waited;
+    if (telemetry != nullptr) {
+      for (const auto expert : waiting_experts) {
+        telemetry->row_late_join_nanoseconds[static_cast<std::size_t>(
+            first_row[static_cast<std::uint32_t>(expert)])] +=
+            static_cast<std::uint64_t>(waited.count());
+      }
+    }
+  }
+
   for (std::uint32_t slot_id = 0; slot_id < cache.slots; ++slot_id) {
     Slot& slot = cache.slot_state[slot_id];
     slot.future_uses =
@@ -1520,8 +2020,6 @@ bool ExpertCacheManager::Resolve(
   cache.pinned_slots.reserve(unique.size());
   std::uint64_t resident_hits = 0;
   std::uint64_t prefetched_in_time = 0;
-  std::uint64_t late_prefetch_requests = 0;
-  std::chrono::nanoseconds prefetch_wait{0};
   for (const auto expert : unique) {
     auto mapped = impl_->expert_id_to_slot[static_cast<std::size_t>(layer_id) *
                                                impl_->num_experts +
@@ -1529,64 +2027,19 @@ bool ExpertCacheManager::Resolve(
     if (mapped >= 0) {
       Slot& slot = cache.slot_state[static_cast<std::uint32_t>(mapped)];
       auto state = slot.state.load(std::memory_order_acquire);
-      bool was_prefetched_ready = state == SlotState::kReadyPinned &&
-                                  slot.prefetch_pinned && slot.prefetch_origin;
-      bool waited_for_prefetch = false;
       if (state == SlotState::kInFlightPinned) {
-        ++late_prefetch_requests;
-        const auto wait_start = std::chrono::steady_clock::now();
-        const auto generation = slot.generation;
-        bool found_job = false;
-        for (const auto& job : cache.prefetch_jobs) {
-          const bool owns_slot = [&] {
-            for (std::size_t i = 0; i < job->slots.size(); ++i) {
-              if (job->slots[i] == static_cast<std::uint32_t>(mapped) &&
-                  job->generations[i] == generation)
-                return true;
-            }
-            return false;
-          }();
-          if (owns_slot) {
-            found_job = true;
-            if (job->reader != nullptr &&
-                job->reader->PromotePrefetch(job->batch_id)) {
-              job->promoted = true;
-            }
-            (void)impl_->FinishPrefetchJob(cache, job, true);
-          }
-        }
-        const auto waited =
-            std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now() - wait_start);
-        state = slot.state.load(std::memory_order_acquire);
-        if (state == SlotState::kInFlightPinned) {
-          SetError(error_msg, found_job
-                                  ? "prefetched expert read is incomplete"
-                                  : "in-flight expert has no completion batch");
-          impl_->Rollback(cache, newly_reserved);
-          return false;
-        }
-        waited_for_prefetch = waited.count() != 0;
-        if (waited_for_prefetch) {
-          prefetch_wait += waited;
-          if (telemetry != nullptr)
-            telemetry->row_late_join_nanoseconds[static_cast<std::size_t>(
-                first_row[static_cast<std::uint32_t>(expert)])] +=
-                static_cast<std::uint64_t>(waited.count());
-        }
+        SetError(error_msg, "prefetched expert read is incomplete");
+        impl_->Rollback(cache, newly_reserved);
+        return false;
       }
       if (state == SlotState::kFree) {
         impl_->Mapping(layer_id, static_cast<std::uint32_t>(expert)) = -1;
         mapped = -1;
       } else if (state == SlotState::kReadyPinned && slot.prefetch_pinned) {
-        // Convert the prefetch pin into the demand pin; this never exposes the
-        // slot to victim selection between prediction and consumption.
-        if (slot.prefetch_origin) {
-          if (was_prefetched_ready)
-            ++prefetched_in_time;
-        } else {
+        if (slot.prefetch_origin)
+          ++prefetched_in_time;
+        else
           ++resident_hits;
-        }
         slot.prefetch_pinned = false;
         slot.prefetch_origin = false;
         slot.last_used = ++cache.use_counter;
@@ -1604,8 +2057,7 @@ bool ExpertCacheManager::Resolve(
         if (count_route_hotness)
           cache.route_hotness[static_cast<std::uint32_t>(expert)] +=
               route_hits[static_cast<std::uint32_t>(expert)];
-        if (!waited_for_prefetch)
-          ++resident_hits;
+        ++resident_hits;
         continue;
       } else if (mapped >= 0) {
         SetError(error_msg, "expert cache slot is already pinned or in flight");
@@ -1617,9 +2069,7 @@ bool ExpertCacheManager::Resolve(
       missing_experts.push_back(expert);
   }
 
-  // Pin every resident/prefetched member of the window before choosing any
-  // victims. Otherwise an early miss can evict a hot resident expert that is
-  // routed by a later row in this same batched window.
+  // Pin every resident/prefetched member before choosing victims.
   for (const std::int32_t expert : missing_experts) {
     const std::int32_t victim = impl_->ChooseVictim(cache);
     if (victim < 0) {
@@ -1655,15 +2105,20 @@ bool ExpertCacheManager::Resolve(
           route_hits[static_cast<std::uint32_t>(expert)];
   }
 
-  struct PendingRead {
-    std::size_t weight;
-    std::uint32_t slot;
-    SsdReadRequest request;
+  struct DemandRead {
+    SsdBatchReader* reader{nullptr};
+    std::uint64_t file_offset{0};
+    std::size_t bytes{0};
+    std::uint32_t slot{0};
+    void* host_destination{nullptr};
+    void* device_destination{nullptr};
   };
-  std::map<std::filesystem::path, std::vector<PendingRead>> grouped;
+  std::vector<DemandRead> reads;
+  reads.reserve(misses.size() * cache.expert_bytes.size());
   std::vector<std::uint64_t> layer_cold_bytes;
   if (telemetry != nullptr)
     layer_cold_bytes.assign(telemetry->rows, 0);
+  const bool device_arenas = impl_->arena_mode == ArenaMode::kDevice;
   for (std::size_t m = 0; m < misses.size(); ++m) {
     const auto [expert, slot] = misses[m];
     if (telemetry != nullptr)
@@ -1680,89 +2135,212 @@ bool ExpertCacheManager::Resolve(
         impl_->Rollback(cache, newly_reserved);
         return false;
       }
-      auto* destination =
-          static_cast<std::uint8_t*>(cache.host_arenas[weight]) +
-          static_cast<std::size_t>(slot) * cache.expert_bytes[weight];
-      grouped[source.file_path].push_back(
-          {weight,
-           slot,
-           {.file_offset =
-                source.file_offset +
-                static_cast<std::uint64_t>(expert) * source.expert_bytes,
-            .bytes = source.expert_bytes,
-            .destination = destination,
-            .destination_capacity = source.expert_bytes}});
+      auto* reader = impl_->Reader(source.file_path, error_msg);
+      if (reader == nullptr) {
+        impl_->Rollback(cache, newly_reserved);
+        return false;
+      }
+      DemandRead read;
+      read.reader = reader;
+      read.file_offset =
+          source.file_offset +
+          static_cast<std::uint64_t>(expert) * source.expert_bytes;
+      read.bytes = source.expert_bytes;
+      read.slot = slot;
+      if (device_arenas) {
+        read.device_destination =
+            static_cast<std::uint8_t*>(cache.device_arenas[weight]) +
+            static_cast<std::size_t>(slot) * cache.expert_bytes[weight];
+      } else {
+        read.host_destination =
+            static_cast<std::uint8_t*>(cache.host_arenas[weight]) +
+            static_cast<std::size_t>(slot) * cache.expert_bytes[weight];
+      }
+      reads.push_back(read);
     }
   }
 
-  const auto stall_start = std::chrono::steady_clock::now();
-  struct DemandBatch {
-    std::future<SsdReadBatchResult> result;
-  };
-  std::vector<DemandBatch> demand_batches;
-  demand_batches.reserve(grouped.size());
-  bool demand_submission_ok = true;
-  bool demand_reads_ok = true;
-  std::uint64_t total_bytes_read = 0;
-  std::size_t next_batch = 0;
-  try {
-    for (auto& [path, reads] : grouped) {
-      auto reader = impl_->Reader(path, error_msg);
-      if (reader == nullptr) {
-        demand_submission_ok = false;
-        break;
-      }
-      std::vector<SsdReadRequest> requests;
-      requests.reserve(reads.size());
-      for (auto& read : reads)
-        requests.push_back(read.request);
-      demand_batches.push_back(
-          {reader->SubmitBatchDemand(std::move(requests))});
+  struct HipEventGuard {
+    hipEvent_t event{nullptr};
+    ~HipEventGuard() {
+      if (event != nullptr)
+        (void)hipEventDestroy(event);
     }
-    demand_reads_ok = demand_submission_ok;
-    for (; next_batch < demand_batches.size(); ++next_batch) {
-      SsdReadBatchResult result = demand_batches[next_batch].result.get();
-      total_bytes_read =
-          result.bytes_read >
-                  std::numeric_limits<std::uint64_t>::max() - total_bytes_read
-              ? std::numeric_limits<std::uint64_t>::max()
-              : total_bytes_read + result.bytes_read;
-      if (record_stats && impl_->stats != nullptr)
-        impl_->stats->RecordStorageRead(result.bytes_read, result.elapsed,
-                                        prefill, false);
-      if (!result.success) {
-        if (demand_reads_ok)
-          SetError(error_msg, result.error.empty() ? "expert demand read failed"
-                                                   : result.error);
-        demand_reads_ok = false;
-      }
-    }
-  } catch (const std::exception& error) {
-    // Drain every submitted shard before releasing this layer's reservations.
-    for (; next_batch < demand_batches.size(); ++next_batch) {
-      try {
-        (void)demand_batches[next_batch].result.get();
-      } catch (...) {
-      }
-    }
+  } demand_event;
+  if (device_arenas && !reads.empty() &&
+      hipEventCreateWithFlags(&demand_event.event, hipEventDisableTiming) !=
+          hipSuccess) {
+    SetError(error_msg, "hipEventCreateWithFlags failed for demand transfer");
     impl_->Rollback(cache, newly_reserved);
-    SetError(error_msg,
-             std::string("expert demand read failed: ") + error.what());
-    return false;
-  } catch (...) {
-    for (; next_batch < demand_batches.size(); ++next_batch) {
-      try {
-        (void)demand_batches[next_batch].result.get();
-      } catch (...) {
-      }
-    }
-    impl_->Rollback(cache, newly_reserved);
-    SetError(error_msg, "expert demand read failed with an unknown exception");
     return false;
   }
-  if (!demand_reads_ok) {
+
+  struct WaveBatch {
+    SsdBatchReader* reader{nullptr};
+    std::vector<std::size_t> read_indices;
+    std::future<SsdReadBatchResult> future;
+    SsdReadBatchResult result;
+    bool got_result{false};
+  };
+  const auto stall_start = std::chrono::steady_clock::now();
+  std::uint64_t total_bytes_read = 0;
+  std::string io_error;
+  std::size_t next_read = 0;
+  while (next_read < reads.size() && io_error.empty()) {
+    std::vector<std::size_t> leases;
+    std::size_t count = 0;
+    if (device_arenas) {
+      lock.unlock();
+      leases = impl_->staging_ring->AcquireDemand(reads.size() - next_read);
+      count = std::min(leases.size(), reads.size() - next_read);
+      if (leases.size() > count) {
+        impl_->staging_ring->ReleaseDemand(
+            std::span<const std::size_t>(leases).subspan(count));
+        leases.resize(count);
+      }
+    } else {
+      lock.unlock();
+      count = reads.size() - next_read;
+    }
+
+    std::map<SsdBatchReader*, std::vector<std::size_t>> grouped;
+    for (std::size_t i = 0; i < count; ++i)
+      grouped[reads[next_read + i].reader].push_back(next_read + i);
+    std::vector<WaveBatch> batches;
+    batches.reserve(grouped.size());
+    bool submitted = true;
+    for (auto& [reader, indices] : grouped) {
+      std::vector<SsdReadRequest> requests;
+      requests.reserve(indices.size());
+      for (std::size_t j = 0; j < indices.size(); ++j) {
+        const DemandRead& read = reads[indices[j]];
+        void* destination = read.host_destination;
+        std::size_t capacity = read.bytes;
+        if (device_arenas) {
+          destination =
+              impl_->staging_ring->buffer(leases[indices[j] - next_read]);
+          capacity = impl_->staging_ring->buffer_bytes();
+        }
+        requests.push_back({.file_offset = read.file_offset,
+                            .bytes = read.bytes,
+                            .destination = destination,
+                            .destination_capacity = capacity});
+      }
+      WaveBatch batch;
+      batch.reader = reader;
+      batch.read_indices = std::move(indices);
+      try {
+        batch.future = reader->SubmitBatchDemand(std::move(requests));
+      } catch (const std::exception& error) {
+        io_error = std::string("expert demand read failed: ") + error.what();
+        submitted = false;
+      } catch (...) {
+        io_error = "expert demand read failed with an unknown exception";
+        submitted = false;
+      }
+      batches.push_back(std::move(batch));
+    }
+    for (auto& batch : batches) {
+      if (!batch.future.valid())
+        continue;
+      try {
+        batch.result = batch.future.get();
+        batch.got_result = true;
+      } catch (const std::exception& error) {
+        if (io_error.empty())
+          io_error = std::string("expert demand read failed: ") + error.what();
+      } catch (...) {
+        if (io_error.empty())
+          io_error = "expert demand read failed with an unknown exception";
+      }
+    }
+    if (submitted) {
+      for (const auto& batch : batches) {
+        if (!batch.got_result || !batch.result.success ||
+            batch.result.requests.size() != batch.read_indices.size()) {
+          if (io_error.empty())
+            io_error = batch.got_result && !batch.result.error.empty()
+                           ? batch.result.error
+                           : "expert demand read failed";
+          break;
+        }
+        total_bytes_read =
+            batch.result.bytes_read >
+                    std::numeric_limits<std::uint64_t>::max() - total_bytes_read
+                ? std::numeric_limits<std::uint64_t>::max()
+                : total_bytes_read + batch.result.bytes_read;
+      }
+    }
+
+    bool event_recorded = false;
+    bool copied = false;
+    if (device_arenas && io_error.empty()) {
+      lock.lock();
+      for (const auto& batch : batches) {
+        for (std::size_t j = 0; j < batch.result.requests.size(); ++j) {
+          const auto& request = batch.result.requests[j];
+          if (!request.completed) {
+            io_error = "expert demand H2D source read was incomplete";
+            break;
+          }
+          const std::size_t read_index = batch.read_indices[j];
+          if (hipMemcpyAsync(reads[read_index].device_destination,
+                             request.Payload(), reads[read_index].bytes,
+                             hipMemcpyHostToDevice,
+                             impl_->transfer_stream) != hipSuccess) {
+            io_error = "expert demand H2D copy failed";
+            break;
+          }
+          copied = true;
+        }
+        if (!io_error.empty())
+          break;
+      }
+      if (io_error.empty()) {
+        if (hipEventRecord(demand_event.event, impl_->transfer_stream) !=
+            hipSuccess)
+          io_error = "expert demand transfer event record failed";
+        else
+          event_recorded = true;
+      }
+      for (const auto& batch : batches) {
+        if (record_stats && impl_->stats != nullptr)
+          impl_->stats->RecordStorageRead(batch.result.bytes_read,
+                                          batch.result.elapsed, prefill, false);
+      }
+      lock.unlock();
+    } else if (!device_arenas) {
+      lock.lock();
+      for (const auto& batch : batches) {
+        if (record_stats && impl_->stats != nullptr)
+          impl_->stats->RecordStorageRead(batch.result.bytes_read,
+                                          batch.result.elapsed, prefill, false);
+      }
+      lock.unlock();
+    }
+
+    if (device_arenas) {
+      if (event_recorded) {
+        if (hipEventSynchronize(demand_event.event) != hipSuccess &&
+            io_error.empty())
+          io_error = "expert demand H2D transfer failed";
+      } else if (copied || !io_error.empty()) {
+        if (hipStreamSynchronize(impl_->transfer_stream) != hipSuccess &&
+            io_error.empty())
+          io_error = "expert demand H2D transport failed";
+      }
+      impl_->staging_ring->ReleaseDemand(leases);
+    }
+    lock.lock();
+    if (!io_error.empty())
+      break;
+    next_read += count;
+  }
+
+  if (!io_error.empty()) {
     if (bytes_read != nullptr)
       *bytes_read = total_bytes_read;
+    SetError(error_msg, io_error);
     impl_->Rollback(cache, newly_reserved);
     return false;
   }
@@ -1874,7 +2452,7 @@ void ExpertCacheManager::FinishPrefetch(std::uint32_t layer_id) noexcept {
     impl_->stats->RecordPrefetchUnused(unused, cache.last_route_was_prefill);
   cache.prefetch_slots.clear();
   impl_->RetireSpeculativeTransaction(cache);
-  impl_->ReapPrefetchJobs(cache);
+  impl_->ReapAllPrefetchJobsLocked();
 }
 
 }  // namespace gufo::storage
