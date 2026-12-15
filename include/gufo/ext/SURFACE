@@ -213,6 +213,7 @@ src/runtime/hip/heap_placement.hpp
 src/runtime/hip/hip_utils.hpp
 src/runtime/hip/host_allocations.hpp
 src/runtime/hip/managed_alloc.hpp
+src/runtime/hip/moe_cache/arena_mode.hpp
 src/runtime/hip/moe_cache/cache_policy.hpp
 src/runtime/hip/moe_cache/expert_cache_manager.hpp
 src/runtime/hip/moe_cache/memory_budget_planner.hpp
@@ -228,6 +229,7 @@ src/runtime/hip/state_memory.hpp
 src/runtime/hip/state_region.hpp
 src/runtime/hip/state_shared_page.hpp
 src/runtime/hip/transfer_pool.hpp
+src/runtime/hip/wddm_budget.hpp
 src/runtime/hip/weight_upload.hpp
 src/runtime/logging/logging.hpp
 src/runtime/lora/adapter.hpp
