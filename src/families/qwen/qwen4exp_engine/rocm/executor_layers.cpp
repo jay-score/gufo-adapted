@@ -885,7 +885,7 @@ bool Executor::PleFetch(Session& session, std::span<const std::int32_t> tokens,
           std::span<const std::uint32_t>(host_rows_.data(), rows),
           std::span<float>(host_emb_ + shared * c.PleEmbeddingDim(),
                            rest.size() * c.PleEmbeddingDim()),
-          std::span(&owner, 1));
+          std::span(&owner, 1), prefill_phase);
       if (!prefetch_.tail) {
         prefetch_.claimed = 0;
         prefetch_.ready = false;
@@ -915,7 +915,7 @@ bool Executor::PleFetch(Session& session, std::span<const std::int32_t> tokens,
       std::span<const std::uint32_t>(host_rows_.data(), n * c.ple_heads),
       std::span<float>(host_emb_,
                        static_cast<std::size_t>(n) * c.PleEmbeddingDim()),
-      std::span(&owner, 1));
+      std::span(&owner, 1), prefill_phase);
   if (!ple_pending_) {
     AssignError(error_msg, "n-gram table read could not start");
   }

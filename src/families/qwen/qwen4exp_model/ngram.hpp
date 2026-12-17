@@ -198,6 +198,8 @@ private:
   storage::SsdStats* stats_{nullptr};
   bool read_prefill_{false};
   std::chrono::steady_clock::time_point read_started_{};
+  std::chrono::steady_clock::time_point read_finished_{};
+  std::atomic<bool> read_had_disk_io_{false};
 
   // A small resident pool keeps decode-time reads from paying thread
   // creation; prefill batches fan out over the same workers.

@@ -3,7 +3,9 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -13,6 +15,7 @@
 #include <random>
 #include <stdexcept>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 #include "src/families/qwen/qwen4exp_model/config.hpp"
@@ -21,6 +24,7 @@
 #include "src/families/qwen/qwen4exp_model/rope_scaling.hpp"
 #include "src/families/qwen/qwen4exp_model/weights.hpp"
 #include "src/platform/os/fs.hpp"
+#include "src/runtime/hip/moe_cache/ssd_stats.hpp"
 #include "tests/support/temporary_directory.hpp"
 
 namespace q = gufo::models::qwen4exp;
@@ -628,6 +632,173 @@ void TestCounters() {
   std::filesystem::remove(path);
 }
 
+void WriteDummyFile(const std::filesystem::path& path) {
+  std::ofstream file(path, std::ios::binary);
+  const std::array<char, 64> zeros{};
+  file.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+  Check(file.good(), "dummy ngram fixture written");
+}
+
+// Time after a gather completes must not be billed to its storage latency.
+void TestPleDelayedWaitRead() {
+  TemporaryDirectory temp("qwen-ngram-delayed");
+  const auto path = temp.path() / "table.bin";
+  WriteDummyFile(path);
+  const auto file = gufo::platform::OpenReadFile(path);
+  Check(gufo::platform::FileValid(file), "open delayed PLE fixture");
+  if (!gufo::platform::FileValid(file))
+    return;
+
+  gufo::storage::SsdStats stats;
+  stats.Start(0);
+  std::atomic<bool> decoded{false};
+  auto reader = [](gufo::platform::PlatformFile, std::uint32_t row,
+                   std::uint8_t* dst, std::size_t row_bytes) -> bool {
+    if (row_bytes < sizeof(float))
+      return false;
+    std::this_thread::sleep_for(std::chrono::microseconds(100));
+    std::memcpy(dst, &row, sizeof(float));
+    return true;
+  };
+  auto decoder = [&decoded](const std::uint8_t* src, std::uint32_t,
+                            float* dst) {
+    std::memcpy(dst, src, sizeof(float));
+    decoded.store(true, std::memory_order_release);
+  };
+  std::string error;
+  auto table = q::NgramTable::OpenEncoded(file, 0, 1, 1, sizeof(float), decoder,
+                                          &error, reader, 0, &stats);
+  gufo::platform::CloseFile(file);
+  Check(table != nullptr, error.c_str());
+  if (!table)
+    return;
+
+  const std::array<std::uint32_t, 1> ids{0};
+  std::array<float, 1> out{};
+  Check(table->StartRead(ids, out), "delayed PLE gather starts");
+  while (!decoded.load(std::memory_order_acquire))
+    std::this_thread::yield();
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  Check(table->WaitRead(), "delayed PLE gather completes");
+  const auto elapsed = stats.Snapshot().ple_read_nanoseconds;
+  Check(elapsed > 0, "delayed PLE gather records storage time");
+  Check(elapsed < 50'000'000,
+        "delayed WaitRead does not bill post-completion sleep");
+}
+
+// A large gather whose rows all hit the shelf must not record disk timing.
+void TestPleAllHitLargeGather() {
+  TemporaryDirectory temp("qwen-ngram-all-hit");
+  const auto path = temp.path() / "table.bin";
+  WriteDummyFile(path);
+  const auto file = gufo::platform::OpenReadFile(path);
+  Check(gufo::platform::FileValid(file), "open all-hit PLE fixture");
+  if (!gufo::platform::FileValid(file))
+    return;
+
+  constexpr std::uint32_t kRows = 1024;
+  gufo::storage::SsdStats stats;
+  stats.Start(0);
+  std::atomic<std::uint64_t> reader_calls{0};
+  auto reader = [&reader_calls](gufo::platform::PlatformFile, std::uint32_t row,
+                                std::uint8_t* dst,
+                                std::size_t row_bytes) -> bool {
+    reader_calls.fetch_add(1, std::memory_order_relaxed);
+    if (row_bytes < sizeof(float))
+      return false;
+    std::this_thread::sleep_for(std::chrono::microseconds(100));
+    std::memcpy(dst, &row, sizeof(float));
+    return true;
+  };
+  auto decoder = [](const std::uint8_t* src, std::uint32_t, float* dst) {
+    std::memcpy(dst, src, sizeof(float));
+  };
+  std::string error;
+  auto table =
+      q::NgramTable::OpenEncoded(file, 0, kRows, 1, sizeof(float), decoder,
+                                 &error, reader, kRows * sizeof(float), &stats);
+  gufo::platform::CloseFile(file);
+  Check(table != nullptr, error.c_str());
+  if (!table)
+    return;
+
+  std::vector<std::uint32_t> ids(kRows);
+  for (std::uint32_t i = 0; i < kRows; ++i)
+    ids[i] = i;
+  std::vector<float> out(kRows);
+  const std::span<const std::uint32_t> rows(ids);
+  const std::span<float> values(out);
+  Check(table->Read(rows, values), "large all-hit gather warms shelf");
+  const auto warm = stats.Snapshot();
+  Check(warm.ple_bytes_read == kRows * sizeof(float),
+        "large gather warm-up records disk bytes");
+  Check(warm.ple_read_nanoseconds > 0,
+        "large gather warm-up records disk time");
+  const auto warm_calls = reader_calls.load(std::memory_order_relaxed);
+  Check(warm_calls == kRows, "large gather warm-up reads every row");
+
+  Check(table->Read(rows, values), "large all-hit gather completes");
+  const auto hit = stats.Snapshot();
+  Check(reader_calls.load(std::memory_order_relaxed) == warm_calls,
+        "large all-hit gather reads no rows from storage");
+  Check(hit.ple_bytes_read == warm.ple_bytes_read,
+        "large all-hit gather records no disk bytes");
+  Check(hit.ple_read_nanoseconds == warm.ple_read_nanoseconds,
+        "large all-hit gather records no disk time");
+}
+
+// StartRead's prefill flag selects the PLE phase telemetry buckets.
+void TestPlePhaseAttribution() {
+  TemporaryDirectory temp("qwen-ngram-phase");
+  const auto path = temp.path() / "table.bin";
+  WriteDummyFile(path);
+  const auto file = gufo::platform::OpenReadFile(path);
+  Check(gufo::platform::FileValid(file), "open phase PLE fixture");
+  if (!gufo::platform::FileValid(file))
+    return;
+
+  gufo::storage::SsdStats stats;
+  stats.Start(0);
+  auto reader = [](gufo::platform::PlatformFile, std::uint32_t row,
+                   std::uint8_t* dst, std::size_t row_bytes) -> bool {
+    if (row_bytes < sizeof(float))
+      return false;
+    std::this_thread::sleep_for(std::chrono::microseconds(100));
+    std::memcpy(dst, &row, sizeof(float));
+    return true;
+  };
+  auto decoder = [](const std::uint8_t* src, std::uint32_t, float* dst) {
+    std::memcpy(dst, src, sizeof(float));
+  };
+  std::string error;
+  auto table = q::NgramTable::OpenEncoded(file, 0, 2, 1, sizeof(float), decoder,
+                                          &error, reader, 0, &stats);
+  gufo::platform::CloseFile(file);
+  Check(table != nullptr, error.c_str());
+  if (!table)
+    return;
+
+  const std::array<std::uint32_t, 1> prefill_ids{0};
+  std::array<float, 1> out{};
+  Check(table->StartRead(prefill_ids, out, {}, true) && table->WaitRead(),
+        "prefill PLE gather completes");
+  const std::array<std::uint32_t, 1> decode_ids{1};
+  Check(table->StartRead(decode_ids, out, {}, false) && table->WaitRead(),
+        "decode PLE gather completes");
+
+  const auto snapshot = stats.Snapshot();
+  Check(snapshot.ple_read_nanoseconds > 0,
+        "phase gathers record global PLE time");
+  Check(snapshot.prefill.ple_read_nanoseconds > 0,
+        "prefill PLE time lands in prefill bucket");
+  Check(snapshot.decode.ple_read_nanoseconds > 0,
+        "decode PLE time lands in decode bucket");
+  Check(
+      snapshot.ple_read_nanoseconds == snapshot.prefill.ple_read_nanoseconds +
+                                           snapshot.decode.ple_read_nanoseconds,
+      "phase PLE time buckets partition global time");
+}
+
 // Split rows fetched by an OpenEncoded row reader must decode
 // identically across cold, duplicate, cached, and error-recovery gathers.
 void TestReaderRows() {
@@ -765,6 +936,9 @@ int main() {
   TestQ8Rows();
   TestDistantRows();
   TestCounters();
+  TestPleDelayedWaitRead();
+  TestPleAllHitLargeGather();
+  TestPlePhaseAttribution();
   TestReaderRows();
   if (failures != 0) {
     std::fprintf(stderr, "%d failures\n", failures);

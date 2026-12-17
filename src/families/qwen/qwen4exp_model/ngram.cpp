@@ -321,6 +321,7 @@ bool NgramTable::ReadOne(std::uint32_t row, float* dst,
   }
   if (owner != nullptr)
     owner->disk_reads_.fetch_add(1, std::memory_order_relaxed);
+  read_had_disk_io_.store(true, std::memory_order_relaxed);
   if (stats_ != nullptr)
     stats_->RecordPleStorageBytes(read_bytes, read_prefill_);
   // Cache only a complete row, still in its original quantized format.
@@ -361,6 +362,7 @@ void NgramTable::Worker() {
     failed_ = failed_ || !ok;
     pending_ -= count;
     if (pending_ == 0) {
+      read_finished_ = std::chrono::steady_clock::now();
       done_.notify_all();
     }
   }
@@ -437,6 +439,7 @@ bool NgramTable::StartRead(std::span<const std::uint32_t> rows,
       owner.counters->rows_.fetch_add(owner.rows, std::memory_order_relaxed);
   }
   read_prefill_ = prefill;
+  read_had_disk_io_.store(false, std::memory_order_relaxed);
   // A node-based map allocates on every gather. Those allocations can wait
   // behind background cache page registration before any GPU work is queued.
   // Keep a flat table at most half full and clear only this gather's size;
@@ -495,8 +498,10 @@ bool NgramTable::StartRead(std::span<const std::uint32_t> rows,
   pending_ = jobs_.size();
   failed_ = false;
   active_ = true;
-  if (pending_ != 0)
+  if (pending_ != 0) {
     read_started_ = std::chrono::steady_clock::now();
+    read_finished_ = read_started_;
+  }
   if (platform::FileValid(warm_file_) && rows.size() < kBatchJobs) {
     warm_until_ = std::chrono::steady_clock::now() + kWarmWindow;
     if (!warm_armed_) {
@@ -521,8 +526,9 @@ bool NgramTable::WaitRead() {
     return false;
   }
   done_.wait(lock, [&] { return pending_ == 0; });
-  const auto read_elapsed = std::chrono::steady_clock::now() - read_started_;
-  if (stats_ != nullptr && !jobs_.empty()) {
+  const auto read_elapsed = read_finished_ - read_started_;
+  if (stats_ != nullptr && !jobs_.empty() &&
+      read_had_disk_io_.load(std::memory_order_relaxed)) {
     stats_->RecordPleStorageElapsed(
         std::chrono::duration_cast<std::chrono::nanoseconds>(read_elapsed),
         read_prefill_);
